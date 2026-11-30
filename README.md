@@ -218,7 +218,7 @@ See LICENSE file for details.
 
 ## Support
 
-- Documentation: [Gitbook](https://pandascript.gitbook.io/pandascript/voicesentinel-processor)
+- Documentation: [docs.pandascript.dev](https://docs.pandascript.dev/voicesentinel/processor/installation/)
 - Discord: [Join our community](https://discord.gg/JAJyuzdgHZ)
 - Issues: [GitHub Issues](https://github.com/jackh54/VoiceSentinel/issues)
 - Security: security@pandadevv.dev
