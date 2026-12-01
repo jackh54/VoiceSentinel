@@ -190,6 +190,9 @@ def _maybe_cleanup(store, root: str, fp: str, server_key: str, retention_seconds
 async def _rate_ok(bucket: Dict[str, List[float]], key: str, limit: int) -> bool:
     now = time.time()
     async with _evidence_lock:
+        if len(bucket) > 10000:
+            for stale in [k for k, ts in bucket.items() if not ts or now - ts[-1] >= 60.0]:
+                del bucket[stale]
         lst = bucket.get(key, [])
         lst = [t for t in lst if now - t < 60.0]
         if not lst:

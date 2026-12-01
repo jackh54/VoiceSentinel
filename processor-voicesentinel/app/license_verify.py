@@ -49,6 +49,7 @@ DEFAULT_VERIFY_URLS = [
 VALID = "valid"
 INVALID = "invalid"
 UNAVAILABLE = "unavailable"
+MAX_CACHE_ENTRIES = 10000
 
 
 @dataclass
@@ -124,6 +125,13 @@ class LicenseVerifier:
         self._cache: dict[str, _CacheEntry] = {}
         self._lock = asyncio.Lock()
 
+    def _prune_never_valid(self, now: float) -> None:
+        # Random keys would otherwise each leave an entry forever. Keys that were ever valid
+        # stay, because the grace window needs their last_valid_ts.
+        for fp in [fp for fp, e in self._cache.items()
+                   if not e.last_valid_ts and now - e.checked_ts >= self.negative_ttl]:
+            del self._cache[fp]
+
     def describe(self) -> str:
         if not self.enabled:
             return "disabled"
@@ -168,6 +176,8 @@ class LicenseVerifier:
 
             if status == INVALID:
                 last_valid = prev.last_valid_ts if prev else 0.0
+                if len(self._cache) > MAX_CACHE_ENTRIES:
+                    self._prune_never_valid(now)
                 self._cache[fingerprint] = _CacheEntry(
                     INVALID, now, last_valid, message, max_servers, current_servers)
                 return self._reject(INVALID, "api_invalid", message)

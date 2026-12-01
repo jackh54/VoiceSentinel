@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 import urllib.error
 import urllib.request
@@ -10,14 +11,15 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-LOAD_REPORT_INTERVAL_SECONDS = 30
+LOAD_REPORT_INTERVAL_SECONDS = 10
 REBALANCE_LOAD_THRESHOLD = 70
 REBALANCE_GAP_PERCENT = 25
-REBALANCE_COOLDOWN_SECONDS = 600
-REBALANCE_INACTIVITY_SECONDS = 90
+REBALANCE_COOLDOWN_SECONDS = 120
+# Load 100 = this many clips waiting or running per STT slot (roughly 10-20 s of latency).
+BACKLOG_CLIPS_PER_SLOT = 8
 
 # Move a single Minecraft server to the high_volume pool when it dominates the queue.
-HEAVY_CLIENT_LOAD_THRESHOLD = 50
+HEAVY_CLIENT_LOAD_THRESHOLD = 90
 HEAVY_CLIENT_SHARE_THRESHOLD = 0.35
 HEAVY_CLIENT_MIN_ENQUEUES = 20
 HEAVY_CLIENT_WINDOW_SECONDS = 120
@@ -121,12 +123,16 @@ def compute_load_metrics(ws_manager: Any, config: dict) -> dict[str, Any]:
 
     active_sessions = len(ws_manager.active_connections)
     cpu_percent = _cpu_percent()
-    # Directory load is queue depth / max only — CPU and sessions are informational.
-    # Empty queue must report 0 (not 1) so balancers prefer idle processors.
-    server_load = max(0, min(100, round(queue_util)))
+    in_flight = ws_manager.console_status.stats["currently_processing"] if ws_manager.console_status else 0
+    capacity = max(1, getattr(ws_manager, "_stt_concurrency", 1)) * BACKLOG_CLIPS_PER_SLOT
+    # Load is backlog against this processor's own throughput, counting clips already
+    # running, so a processor with every slot busy never looks as idle as an empty one.
+    server_load = max(0, min(100, round(100.0 * (qsize + in_flight) / capacity)))
 
     return {
         "serverLoad": server_load,
+        "backlogLoad": server_load,
+        "inFlight": in_flight,
         "activeSessions": active_sessions,
         "cpuPercent": round(cpu_percent, 2),
         "processingQueueSize": qsize,
@@ -179,6 +185,7 @@ async def post_load_report(ws_manager: Any, config: dict) -> bool:
         "serverId": settings["server_id"],
         "serverIp": settings["server_ip"],
         "serverLoad": metrics["serverLoad"],
+        "backlogLoad": metrics["backlogLoad"],
         "activeSessions": metrics["activeSessions"],
         "cpuPercent": metrics["cpuPercent"],
         "processingQueueSize": metrics["processingQueueSize"],
@@ -434,10 +441,6 @@ class CdnLoadMonitor:
         if server_load < REBALANCE_LOAD_THRESHOLD:
             return
 
-        last_activity = getattr(self.ws_manager, "_last_activity_at", 0.0)
-        if last_activity and (time.time() - last_activity) < REBALANCE_INACTIVITY_SECONDS:
-            return
-
         now = time.time()
         if now - self._last_rebalance_at < REBALANCE_COOLDOWN_SECONDS:
             return
@@ -459,7 +462,18 @@ class CdnLoadMonitor:
             "serverLoad": server_load,
             "bestOtherLoad": best_other_load,
         }
-        sent = await self.ws_manager.broadcast_rebalance(payload)
+        # Move only enough clients to close about half the gap; moving everyone just
+        # overloads the peer they all pick. A client's queued clips are lost when it switches,
+        # so prefer clients with nothing waiting, then the busiest of those.
+        client_ids = list(self.ws_manager.active_connections)
+        move_count = max(1, math.ceil(len(client_ids) * gap / (2 * server_load)))
+        counts = self.ws_manager.recent_enqueue_counts()
+        queued = self.ws_manager._queued_per_client
+        client_ids.sort(key=lambda cid: (queued.get(cid, 0), -counts.get(cid, 0)))
+        sent = 0
+        for client_id in client_ids[:move_count]:
+            if await self.ws_manager.send_rebalance(client_id, payload):
+                sent += 1
         if sent > 0:
             self._last_rebalance_at = now
             logger.info(

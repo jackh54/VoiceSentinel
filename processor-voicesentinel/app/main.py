@@ -7,7 +7,10 @@ import asyncio
 import time
 import base64
 import hashlib
-from collections import deque
+import hmac
+import re
+from functools import lru_cache
+from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -22,7 +25,7 @@ from app.config_loader import load_config
 from app.storage import init_storage, get_storage, storage_key
 from app.llm_profanity import LLMProfanityDetector
 from app.console_status import ConsoleStatus
-from app.pool_audit import setup_pool_audit, pool_audit_emit, pool_transcript_append
+from app.pool_audit import setup_pool_audit, pool_audit_emit, pool_transcript_append, prune_pool_transcripts
 from app.license_verify import (
     LicenseVerifier,
     client_handshake_signature,
@@ -160,6 +163,17 @@ def _parse_positive_int(value, default: int = 1) -> int:
     return max(1, parsed)
 
 
+def _word_set(words) -> frozenset:
+    return frozenset(w for w in words if isinstance(w, str))
+
+
+@lru_cache(maxsize=256)
+def _profanity_filter(words: frozenset, case_sensitive: bool, partial_match: bool) -> ProfanityFilter:
+    # Compiling one regex per word on every clip was the main per-clip moderation cost;
+    # each server's lists rarely change, so the compiled filter is reused.
+    return ProfanityFilter(words=list(words), case_sensitive=case_sensitive, partial_match=partial_match)
+
+
 class WebSocketManager:
     def __init__(self):
         self.active_connections = {}
@@ -177,10 +191,9 @@ class WebSocketManager:
         self._worker_tasks = []
         self._stt_semaphore = None
         self._console_update_task = None
-        self._last_activity_at = time.time()
-    
-    def note_activity(self) -> None:
-        self._last_activity_at = time.time()
+        self._queued_per_client = Counter()
+        self._per_client_queue_max = 100
+        self._max_job_age_seconds = 20.0
 
     def note_enqueue(self, client_id: str) -> None:
         """Track recent queue submissions for high-volume client detection."""
@@ -217,20 +230,8 @@ class WebSocketManager:
             return True
         except Exception as e:
             logger.warning("Rebalance send failed for %s: %s", client_id, e)
-            self.disconnect(client_id)
+            self.disconnect(client_id, websocket)
             return False
-
-    async def broadcast_rebalance(self, payload: dict) -> int:
-        message = {"type": "rebalance", **payload}
-        sent = 0
-        for client_id, websocket in list(self.active_connections.items()):
-            try:
-                await websocket.send_json(message)
-                sent += 1
-            except Exception as e:
-                logger.warning("Rebalance broadcast failed for %s: %s", client_id, e)
-                self.disconnect(client_id)
-        return sent
 
     async def initialize(self, config):
         self.config = config
@@ -252,6 +253,12 @@ class WebSocketManager:
             )
             worker_count = stt_concurrency
         self._stt_semaphore = asyncio.Semaphore(stt_concurrency)
+        # One Minecraft server must not fill the shared queue and starve the others.
+        self._per_client_queue_max = _parse_positive_int(
+            processing_config.get("per_client_queue_max", 100), 100)
+        # A mute decision for speech this old is useless, so skip the work.
+        self._max_job_age_seconds = float(_parse_positive_int(
+            processing_config.get("max_job_age_seconds", 20), 20))
         self._worker_count = worker_count
         self._stt_concurrency = stt_concurrency
         self._worker_tasks = [
@@ -282,9 +289,13 @@ class WebSocketManager:
             get_storage().ensure_prefix(save_path)
             self._cleanup_old_recordings(save_path, recordings_config.get("retention_days", 7))
     
-    async def connect(self, websocket: WebSocket, client_id: str):
-        await websocket.accept()
+    def register(self, client_id: str, websocket: WebSocket) -> bool:
+        """Bind an authenticated socket to its client id. Refuses an id that another socket
+        already holds, so nobody can take over a live connection by reusing its id."""
+        if client_id in self.active_connections:
+            return False
         self.active_connections[client_id] = websocket
+        return True
 
     def set_client_license(self, client_id: str, fingerprint: str, license_plain: str) -> None:
         self._license_fingerprints[client_id] = fingerprint or ""
@@ -302,11 +313,11 @@ class WebSocketManager:
     def get_license_plain(self, client_id: str) -> str:
         return self._license_plain.get(client_id, "")
 
-    def disconnect(self, client_id: str, skip_pool_disconnect_audit: bool = False) -> None:
-        if self.config.get("pool_server") and not skip_pool_disconnect_audit:
-            fp = self.get_license_fingerprint(client_id)
-            lk = self.get_license_plain(client_id)
-            pool_audit_emit(self.config, "disconnect", client_id, fp, license_key=lk)
+    def disconnect(self, client_id: str, websocket: WebSocket) -> None:
+        if self.active_connections.get(client_id) is not websocket:
+            return
+        if self.config.get("pool_server"):
+            pool_audit_emit(self.config, "disconnect", client_id, self.get_license_fingerprint(client_id))
         self._license_fingerprints.pop(client_id, None)
         self._license_plain.pop(client_id, None)
         self._auth_server_keys.pop(client_id, None)
@@ -344,12 +355,14 @@ class WebSocketManager:
         return [], {}
     
     async def send_message(self, client_id: str, message: dict):
-        if client_id in self.active_connections:
-            try:
-                await self.active_connections[client_id].send_json(message)
-            except Exception as e:
-                logger.error(f"Send failed: {e}")
-                self.disconnect(client_id)
+        websocket = self.active_connections.get(client_id)
+        if websocket is None:
+            return
+        try:
+            await websocket.send_json(message)
+        except Exception as e:
+            logger.error(f"Send failed: {e}")
+            self.disconnect(client_id, websocket)
     
     def _max_buffer_bytes(self) -> int:
         max_ms = self.config.get("audio", {}).get("max_audio_length_ms", 30000)
@@ -371,7 +384,6 @@ class WebSocketManager:
     
     async def process_audio(self, client_id: str, audio_data: bytes, profanity_words: list, player_name: str = None, session_id: str = None, language_word_lists: dict = None):
         try:
-            self.note_activity()
             self.buffer_metadata[client_id] = {
                 'player_name': player_name,
                 'session_id': session_id,
@@ -408,7 +420,6 @@ class WebSocketManager:
         language_hint: str = None,
     ):
         try:
-            self.note_activity()
             final_audio = self.audio_buffers.get(client_id, b'') + audio_data
             self.audio_buffers[client_id] = b''
             
@@ -434,9 +445,13 @@ class WebSocketManager:
                 "partial_match": partial_match,
                 "case_sensitive": case_sensitive,
                 "language_hint": language_hint,
+                "enqueued_at": time.monotonic(),
             }
             try:
+                if self._queued_per_client[client_id] >= self._per_client_queue_max:
+                    raise asyncio.QueueFull
                 self._processing_queue.put_nowait(job)
+                self._queued_per_client[client_id] += 1
                 self.note_enqueue(client_id)
             except asyncio.QueueFull:
                 logger.warning(f"Processing queue full, dropping recording for client {client_id}")
@@ -447,7 +462,6 @@ class WebSocketManager:
                     "queue_drop",
                     client_id,
                     fp,
-                    license_key=self.get_license_plain(client_id),
                     player=player_name,
                     session_id=session_id or client_id,
                 )
@@ -477,7 +491,8 @@ class WebSocketManager:
             
             save_path = recordings_config.get("save_path", "recordings/")
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"{timestamp}_{player_name}_{'flagged' if flagged else 'clean'}.wav"
+            safe_player = re.sub(r"[^a-zA-Z0-9_]", "_", str(player_name))[:32]
+            filename = f"{timestamp}_{safe_player}_{'flagged' if flagged else 'clean'}.wav"
             
             audio_key = storage_key(save_path, filename)
             get_storage().write_bytes(audio_key, audio_data)
@@ -529,13 +544,9 @@ class WebSocketManager:
             
             actual_player_name = player_name or client_id
             
-            transcription_timeout = self.config.get("transcription", {}).get("timeout_seconds", 30)
             stt_start = time.monotonic()
             async with self._stt_semaphore:
-                transcript, detected_language = await asyncio.wait_for(
-                    self.transcriber.transcribe(audio_data),
-                    timeout=float(transcription_timeout)
-                )
+                transcript, detected_language = await self.transcriber.transcribe(audio_data)
             stt_time_ms = max(0, int((time.monotonic() - stt_start) * 1000))
 
             if client_id not in self.active_connections:
@@ -554,21 +565,13 @@ class WebSocketManager:
             
             profanity_flagged_words = []
             if transcript and language_profanity:
-                temp_filter = ProfanityFilter(
-                    words=language_profanity,
-                    case_sensitive=case_sensitive,
-                    partial_match=partial_match,
-                )
-                profanity_flagged_words = temp_filter.check_text(transcript)
-            
+                profanity_flagged_words = _profanity_filter(
+                    _word_set(language_profanity), case_sensitive, partial_match).check_text(transcript)
+
             mute_flagged_words = []
             if transcript and language_mute:
-                temp_filter = ProfanityFilter(
-                    words=language_mute,
-                    case_sensitive=case_sensitive,
-                    partial_match=partial_match,
-                )
-                mute_flagged_words = temp_filter.check_text(transcript)
+                mute_flagged_words = _profanity_filter(
+                    _word_set(language_mute), case_sensitive, partial_match).check_text(transcript)
             
             is_profane = len(profanity_flagged_words) > 0
             should_mute = len(mute_flagged_words) > 0
@@ -648,7 +651,6 @@ class WebSocketManager:
                     await report_buffer_append_async(self.config, fp_rb, sk_auth, rec, wav)
             if self.config.get("pool_server"):
                 fp = self.get_license_fingerprint(client_id)
-                lk = self.get_license_plain(client_id)
                 pool_record = {
                     "event": "transcript",
                     "ts": datetime.now(timezone.utc).isoformat(),
@@ -661,8 +663,8 @@ class WebSocketManager:
                     "detected_language": detected_language,
                     "processing_time_ms": processing_time_ms,
                 }
-                await asyncio.to_thread(
-                    pool_transcript_append, self.config, fp, lk, pool_record)
+                if (transcript or "").strip():
+                    await asyncio.to_thread(pool_transcript_append, self.config, fp, pool_record)
                 if is_profane or should_mute:
                     await asyncio.to_thread(
                         pool_audit_emit,
@@ -670,7 +672,6 @@ class WebSocketManager:
                         "transcription_flagged",
                         client_id,
                         fp,
-                        license_key=lk,
                         player=actual_player_name,
                         session_id=actual_session_id,
                         profanity_hits=len(profanity_flagged_words),
@@ -681,7 +682,6 @@ class WebSocketManager:
                 self._save_recording_sync, audio_data, actual_player_name, is_profane, transcript or "")
             
         except asyncio.TimeoutError:
-            logger.error(f"Processing timeout after {transcription_timeout}s")
             if client_id in self.active_connections:
                 await self._send_processing_error(
                     client_id, player_name, session_id, "timeout")
@@ -698,9 +698,15 @@ class WebSocketManager:
             try:
                 job = await self._processing_queue.get()
                 try:
-                    self.note_activity()
                     client_id = job["client_id"]
+                    self._queued_per_client[client_id] -= 1
+                    if self._queued_per_client[client_id] <= 0:
+                        del self._queued_per_client[client_id]
                     if client_id not in self.active_connections:
+                        continue
+                    if time.monotonic() - job["enqueued_at"] > self._max_job_age_seconds:
+                        await self._send_processing_error(
+                            client_id, job.get("player_name"), job.get("session_id"), "stale")
                         continue
                     await self._process_audio_async(
                         client_id,
@@ -751,6 +757,18 @@ def _console_runtime_snapshot() -> dict:
     }
 
 
+TRANSCRIPT_PRUNE_INTERVAL_SECONDS = 6 * 3600
+
+
+async def transcript_prune_task():
+    while True:
+        try:
+            await asyncio.to_thread(prune_pool_transcripts, config)
+        except Exception:
+            logger.exception("Transcript pruning failed; retrying next cycle")
+        await asyncio.sleep(TRANSCRIPT_PRUNE_INTERVAL_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_storage(".")
@@ -758,10 +776,12 @@ async def lifespan(app: FastAPI):
         bool(config.get("pool_server", False)),
         config.get("pool_server_audit_log", "logs/pooled_server_audit.jsonl"),
     )
+    prune_task = None
     if config.get("pool_server"):
         Path(config.get("pool_server_transcripts_dir", "logs/pool_transcripts_by_license")).mkdir(
             parents=True, exist_ok=True
         )
+        prune_task = asyncio.create_task(transcript_prune_task())
         logger.info(
             "Public pool processor: set server.server_key in config.json "
             "(gitignored) to match the plugin pool auth key"
@@ -786,6 +806,8 @@ async def lifespan(app: FastAPI):
         if settings:
             logger.info("CDN load reporting enabled for %s", settings["server_ip"])
     yield
+    if prune_task is not None:
+        prune_task.cancel()
     if cdn_load_monitor is not None:
         await cdn_load_monitor.stop()
         cdn_load_monitor = None
@@ -812,7 +834,10 @@ app = FastAPI(
     title="VoiceSentinel Processor",
     description="Real-time audio processing and transcription service",
     version=VERSION,
-    lifespan=lifespan
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 
 
@@ -836,8 +861,7 @@ async def _enforce_license_http(license_plain: str, fingerprint: str, remote_ip:
     decision = await license_verifier.verify(license_plain, fingerprint)
     if not decision.allow:
         pool_audit_emit(
-            config, "license_rejected", context, fingerprint,
-            license_key=license_plain, remote_ip=remote_ip,
+            config, "license_rejected", context, fingerprint, remote_ip=remote_ip,
             reason=decision.reason, verify_status=decision.status,
             verify_message=decision.message,
         )
@@ -884,7 +908,7 @@ async def report_evidence(
     sk_for_query = ""
     if cfg_key:
         req_key = request.headers.get("x-server-key") or ""
-        if req_key != cfg_key:
+        if not hmac.compare_digest(req_key.encode("utf-8"), cfg_key.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Invalid server key")
         sk_for_query = req_key
     else:
@@ -932,7 +956,7 @@ async def report_audio(
     sk_for_query = ""
     if cfg_key:
         req_key = request.headers.get("x-server-key") or ""
-        if req_key != cfg_key:
+        if not hmac.compare_digest(req_key.encode("utf-8"), cfg_key.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Invalid server key")
         sk_for_query = req_key
     else:
@@ -971,17 +995,56 @@ async def get_stats():
         ),
     }
 
+AUTH_TIMEOUT_SECONDS = 10.0
+AUTH_FAILURES_PER_MINUTE = 20
+_auth_failures: dict[str, deque] = {}
+
+
+def _auth_failures_recent(remote_ip: str) -> int:
+    attempts = _auth_failures.get(remote_ip)
+    if not attempts:
+        return 0
+    cutoff = time.monotonic() - 60.0
+    while attempts and attempts[0] < cutoff:
+        attempts.popleft()
+    return len(attempts)
+
+
+def _note_auth_failure(remote_ip: str) -> None:
+    """Each failed auth can cost an outbound license-API call, so failures are rate limited
+    per IP. Successful auths are never counted."""
+    if len(_auth_failures) > 10000:
+        for ip in [ip for ip in _auth_failures if _auth_failures_recent(ip) == 0]:
+            del _auth_failures[ip]
+    _auth_failures.setdefault(remote_ip, deque()).append(time.monotonic())
+
+
+async def _reject_auth(websocket: WebSocket, reason: str) -> None:
+    # Sent on the socket itself: an unauthenticated socket is never in active_connections.
+    await websocket.send_json({"type": "auth_failed", "reason": reason})
+    await websocket.close()
+
+
 @app.websocket("/ws/{client_id}")
 async def websocket_endpoint(websocket: WebSocket, client_id: str):
-    await ws_manager.connect(websocket, client_id)
+    await websocket.accept()
     authenticated = False
-    
+    auth_deadline = time.monotonic() + AUTH_TIMEOUT_SECONDS
+
     try:
         while True:
-            data = await websocket.receive_json()
+            if authenticated:
+                data = await websocket.receive_json()
+            else:
+                try:
+                    data = await asyncio.wait_for(
+                        websocket.receive_json(), timeout=max(0.0, auth_deadline - time.monotonic()))
+                except asyncio.TimeoutError:
+                    await websocket.close(code=1008)
+                    return
             message_type = data.get("type", "")
             
-            if message_type == "auth":
+            if message_type == "auth" and not authenticated:
                 server_key = data.get("server_key", "")
                 expected_key = effective_server_key(config)
 
@@ -1000,19 +1063,18 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                         "auth_failed",
                         client_id,
                         fingerprint,
-                        license_key=license_plain,
                         remote_ip=remote_ip,
                         reason="server_key_not_configured",
                     )
-                    await ws_manager.send_message(client_id, {
-                        "type": "auth_failed",
-                        "reason": "Processor server key not configured",
-                    })
-                    await websocket.close()
-                    ws_manager.disconnect(client_id, skip_pool_disconnect_audit=True)
+                    await _reject_auth(websocket, "Processor server key not configured")
                     return
 
-                if server_key == expected_key:
+                if _auth_failures_recent(remote_ip) >= AUTH_FAILURES_PER_MINUTE:
+                    await _reject_auth(websocket, "Too many failed attempts, try again later")
+                    return
+
+                if isinstance(server_key, str) and hmac.compare_digest(
+                        server_key.encode("utf-8"), expected_key.encode("utf-8")):
                     # Client integrity / version signal (tamper detection). Recompute the
                     # plugin's handshake HMAC; a crack that stubbed or rebuilt the auth path
                     # will not reproduce it. This is a flag for the audit log, not a gate —
@@ -1036,7 +1098,6 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                             "license_rejected",
                             client_id,
                             fingerprint,
-                            license_key=license_plain,
                             remote_ip=remote_ip,
                             reason=decision.reason,
                             verify_status=decision.status,
@@ -1050,25 +1111,31 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                             fingerprint[:12] or "<none>", remote_ip or "?",
                             decision.reason, client_integrity, decision.message,
                         )
-                        await ws_manager.send_message(client_id, {
-                            "type": "auth_failed",
-                            "reason": "License verification failed",
-                        })
-                        await websocket.close()
-                        ws_manager.disconnect(client_id, skip_pool_disconnect_audit=True)
+                        _note_auth_failure(remote_ip)
+                        await _reject_auth(websocket, "License verification failed")
                         return
 
+                    if not ws_manager.register(client_id, websocket):
+                        logger.warning(
+                            "Refused second connection for client id %s from %s", client_id, remote_ip or "?")
+                        pool_audit_emit(
+                            config,
+                            "auth_failed",
+                            client_id,
+                            fingerprint,
+                            remote_ip=remote_ip,
+                            reason="client_id_in_use",
+                        )
+                        await _reject_auth(websocket, "Client id already connected")
+                        return
                     authenticated = True
                     ws_manager.set_client_license(client_id, fingerprint, license_plain)
-                    ws_manager.set_auth_server_key(
-                        client_id, server_key if isinstance(server_key, str) else ""
-                    )
+                    ws_manager.set_auth_server_key(client_id, server_key)
                     pool_audit_emit(
                         config,
                         "auth_success",
                         client_id,
                         fingerprint,
-                        license_key=license_plain,
                         remote_ip=remote_ip,
                         verify_status=decision.status,
                         verify_reason=decision.reason,
@@ -1095,13 +1162,11 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                         "auth_failed",
                         client_id,
                         fingerprint,
-                        license_key=license_plain,
                         remote_ip=remote_ip,
                         reason="invalid_server_key",
                     )
-                    await ws_manager.send_message(client_id, {"type": "auth_failed", "reason": "Invalid server key"})
-                    await websocket.close()
-                    ws_manager.disconnect(client_id, skip_pool_disconnect_audit=True)
+                    _note_auth_failure(remote_ip)
+                    await _reject_auth(websocket, "Invalid server key")
                     return
                     
             elif message_type == "audio_chunk" and authenticated:
@@ -1167,13 +1232,13 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                         logger.error(f"Audio decode failed: {e}")
                         
             elif message_type == "ping":
-                await ws_manager.send_message(client_id, {"type": "pong", "timestamp": data.get("timestamp", 0)})
-            
+                await websocket.send_json({"type": "pong", "timestamp": data.get("timestamp", 0)})
+
     except WebSocketDisconnect:
-        ws_manager.disconnect(client_id)
+        ws_manager.disconnect(client_id, websocket)
     except Exception as e:
         logger.error(f"WebSocket error for {client_id}: {e}")
-        ws_manager.disconnect(client_id)
+        ws_manager.disconnect(client_id, websocket)
 
 if __name__ == "__main__":
     config = load_config()

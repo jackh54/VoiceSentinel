@@ -2,8 +2,8 @@ import asyncio
 import io
 import logging
 import os
-import tempfile
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -59,6 +59,7 @@ class FasterWhisperTranscriber:
         sample_rate = int(audio_cfg.get("sample_rate", TARGET_SAMPLE_RATE))
         channels = int(audio_cfg.get("channels", 1))
         self._min_audio_bytes = 44 + int(min_ms * (sample_rate * channels * 2) / 1000.0)
+        self._wav_bytes_per_second = sample_rate * channels * 2
 
     def _load_model(self):
         try:
@@ -78,6 +79,9 @@ class FasterWhisperTranscriber:
             processing = self.config.get("processing", {}) or {}
             # One model worker per STT slot; otherwise concurrent transcribe() calls queue inside CTranslate2.
             stt_workers = max(1, int(processing.get("stt_concurrency") or processing.get("worker_count") or 1))
+            # Own pool, one thread per model worker: a stuck transcription must not starve the
+            # default executor that license checks, load reports and log writes share.
+            self._executor = ThreadPoolExecutor(max_workers=stt_workers, thread_name_prefix="stt")
 
             logger.info(
                 "Loading Faster Whisper model=%s device=%s compute=%s (first run may download several GB)",
@@ -103,6 +107,12 @@ class FasterWhisperTranscriber:
             logger.error(f"Failed to load model: {e}")
             raise
 
+    def _max_new_tokens(self, audio_data: bytes) -> int:
+        seconds = max(0, len(audio_data) - 44) / self._wav_bytes_per_second
+        # Fast speech is ~4 tokens/s; this leaves room for it while stopping a looping
+        # decode long before Whisper's 448-token limit.
+        return min(224, int(6 * seconds) + 16)
+
     def _transcribe_sync(self, audio_data: bytes) -> tuple:
         language = None if self.language == "auto" else self.language
         transcribe_kwargs = {
@@ -110,6 +120,11 @@ class FasterWhisperTranscriber:
             "beam_size": self.beam_size,
             "temperature": 0.0,
             "vad_filter": self.vad_filter,
+            # Clips are at most 30 s, so one window covers them; timestamps only add seek
+            # passes that re-encode the audio when a decode is cut short.
+            "without_timestamps": True,
+            "condition_on_previous_text": False,
+            "max_new_tokens": self._max_new_tokens(audio_data),
         }
 
         if self.use_memory_input:
@@ -121,19 +136,8 @@ class FasterWhisperTranscriber:
             except Exception as e:
                 logger.debug("In-memory transcribe failed, falling back to temp file: %s", e)
 
-        temp_audio_path = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temp_audio:
-                temp_audio.write(audio_data)
-                temp_audio_path = temp_audio.name
-            segments, info = self.model.transcribe(temp_audio_path, **transcribe_kwargs)
-            return self._segments_to_result(segments, info)
-        finally:
-            if temp_audio_path and os.path.exists(temp_audio_path):
-                try:
-                    os.unlink(temp_audio_path)
-                except Exception:
-                    pass
+        segments, info = self.model.transcribe(io.BytesIO(audio_data), **transcribe_kwargs)
+        return self._segments_to_result(segments, info)
 
     @staticmethod
     def _segments_to_result(segments, info) -> tuple:
@@ -152,18 +156,15 @@ class FasterWhisperTranscriber:
             return "", "unknown"
 
         loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(self._executor, self._transcribe_sync, audio_data)
         try:
-            result = await asyncio.wait_for(
-                loop.run_in_executor(None, self._transcribe_sync, audio_data),
-                timeout=self.timeout_seconds
-            )
-            return result
+            return await asyncio.wait_for(asyncio.shield(future), timeout=self.timeout_seconds)
         except asyncio.TimeoutError:
-            logger.error("Transcription timeout")
-            return "", "unknown"
-        except Exception as e:
-            logger.error(f"Transcription failed: {e}")
-            return "", "unknown"
+            # The thread can't be cancelled. Hold the caller's STT slot until it really
+            # finishes, so the next job doesn't queue inside CTranslate2 behind it.
+            logger.error("Transcription timed out after %ss; waiting for the thread to finish", self.timeout_seconds)
+            await asyncio.gather(future, return_exceptions=True)
+            raise
 
 
 def create_transcriber(transcriber_type: str, **kwargs):

@@ -2,6 +2,7 @@
   "pool_server": false,
   "pool_server_audit_log": "logs/pooled_server_audit.jsonl",
   "pool_server_transcripts_dir": "logs/pool_transcripts_by_license",
+  "pool_server_transcript_retention_days": 30,
   "pool_server_load": {
     "directory_load_url": "https://api.pandascript.dev/cdn/voicesentinel/load",
     "report_key": "",
@@ -35,12 +36,12 @@
     "device": "cpu",
     "compute_type": "int8",
     "timeout_seconds": 30,
-    "cpu_threads": 2,
+    "cpu_threads": 1,
     "beam_size": 5,
     "vad_filter": true,
     "use_memory_input": false,
     "huggingface_token": "",
-    "_comment": "Model options: base (fastest, ~150MB), small (~500MB), medium (~1.5GB), large-v2/v3 (~3GB). beam_size: 1 is faster, 5 is more accurate. use_memory_input: skip temp WAV files when true. Language: 'auto' for automatic detection (recommended for multi-language), 'en' for English-only (forces English transcription, may misinterpret other languages)"
+    "_comment": "Model options: base (fastest, ~150MB), small (~500MB), medium (~1.5GB), large-v2/v3 (~3GB). beam_size: 1 is faster, 5 is more accurate. cpu_threads: threads per transcription; processing.stt_concurrency transcriptions run in parallel, so keep cpu_threads x stt_concurrency at or below your CPU cores. use_memory_input: decode WAV in Python instead of with FFmpeg. Language: 'auto' for automatic detection (recommended for multi-language), 'en' for English-only (forces English transcription, may misinterpret other languages)"
   },
   "audio": {
     "min_audio_length_ms": 50,
@@ -57,7 +58,9 @@
     "queue_max_size": 500,
     "worker_count": 4,
     "stt_concurrency": 4,
-    "_comment": "worker_count: parallel queue workers. stt_concurrency: max simultaneous transcriptions (defaults to worker_count). Increase both for busy pool servers; lower on CPU-only hosts if load is too high."
+    "per_client_queue_max": 100,
+    "max_job_age_seconds": 20,
+    "_comment": "worker_count: parallel queue workers. stt_concurrency: max simultaneous transcriptions (defaults to worker_count); set it to about your CPU cores with transcription.cpu_threads 1. per_client_queue_max: most clips one Minecraft server may have waiting, so one server can't fill the queue for everyone. max_job_age_seconds: clips that waited longer are skipped, since a mute that late is useless."
   },
   "response": {
     "include_audio": false,

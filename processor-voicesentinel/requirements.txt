@@ -1,6 +1,8 @@
 fastapi==0.115.14
 uvicorn[standard]==0.35.0
-faster-whisper>=1.0.0
+faster-whisper==1.2.1
+# av 19 removed an option faster-whisper 1.2.1 passes, and every clip then fails.
+av==18.0.0
 numpy==1.26.4
 websockets==12.0
 boto3>=1.35.0
