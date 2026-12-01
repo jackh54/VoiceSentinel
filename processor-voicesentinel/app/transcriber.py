@@ -75,6 +75,9 @@ class FasterWhisperTranscriber:
             device = self.config.get("transcription", {}).get("device", "cpu")
             compute_type = self.config.get("transcription", {}).get("compute_type", "int8")
             cpu_threads = self.config.get("transcription", {}).get("cpu_threads", 2)
+            processing = self.config.get("processing", {}) or {}
+            # One model worker per STT slot; otherwise concurrent transcribe() calls queue inside CTranslate2.
+            stt_workers = max(1, int(processing.get("stt_concurrency") or processing.get("worker_count") or 1))
 
             logger.info(
                 "Loading Faster Whisper model=%s device=%s compute=%s (first run may download several GB)",
@@ -91,7 +94,8 @@ class FasterWhisperTranscriber:
                 self.model_name,
                 device=device,
                 compute_type=compute_type,
-                num_workers=cpu_threads
+                cpu_threads=cpu_threads,
+                num_workers=stt_workers,
             )
 
             logger.info("Faster Whisper model loaded: %s", self.model_name)
