@@ -225,6 +225,9 @@ See LICENSE file for details.
 
 ## Changelog
 
+### Plugin 3.11.1
+- Bug fixes and security fixes. Updating is recommended for all servers.
+
 ### Plugin 3.11.0
 - New `consent.on_deny: MUTE` for `consent.mode: GUI`. A player who denies the voice chat rules stays on the server and can hear voice chat, but nobody hears them until they accept. Works with Simple Voice Chat and PlasmoVoice
 - New `consent.muted_message`, sent to players who deny in MUTE mode. Existing configs get it automatically (config-version 18)
