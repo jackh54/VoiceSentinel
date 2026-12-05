@@ -166,6 +166,7 @@ class FrameTests(unittest.TestCase):
             "no utterance id": frame(header={"seq": 0}),
             "bool seq": frame(header={"utterance_id": "u", "seq": True}),
             "negative seq": frame(header={"utterance_id": "u", "seq": -1}),
+            "empty non-final": frame(pcm=b""),
         }
         for name, data in cases.items():
             with self.subTest(name):
@@ -198,6 +199,28 @@ class AssemblerTests(unittest.TestCase):
         self.assertNotIn("u0", a._open)
         a.add(parse_audio_frame(frame("late", pcm=b"..")), now=100.0 + pool_v2.OPEN_UTTERANCE_TTL_SECONDS + 1)
         self.assertEqual(list(a._open), ["late"])
+        reasons = [(d["utterance_id"], d["reason"]) for d in a.take_dropped()]
+        self.assertEqual(reasons[:5], [(f"u{i}", "too_many_open_utterances") for i in range(5)])
+        self.assertEqual({r for _, r in reasons[5:]}, {"expired"})
+        self.assertEqual(a.take_dropped(), [])
+
+    def test_frames_per_utterance_are_capped(self):
+        a = UtteranceAssembler(max_pcm_bytes=10_000_000)
+        for seq in range(pool_v2.MAX_FRAMES_PER_UTTERANCE):
+            a.add(parse_audio_frame(frame(seq=seq, pcm=b"..")))
+        self.assertIsNone(a.add(parse_audio_frame(frame(seq=pool_v2.MAX_FRAMES_PER_UTTERANCE, pcm=b".."))))
+        self.assertEqual(a._open, {})
+        self.assertEqual(a.take_dropped(), [
+            {"utterance_id": "u1", "reason": "too_many_frames", "player": "Steve", "session_id": "s1"}])
+
+    def test_total_open_bytes_per_client_are_capped(self):
+        a = UtteranceAssembler(max_pcm_bytes=100)
+        a.add(parse_audio_frame(frame("old", pcm=b"." * 100)), now=1.0)
+        a.add(parse_audio_frame(frame("mid", pcm=b"." * 100)), now=2.0)
+        a.add(parse_audio_frame(frame("new", pcm=b"." * 60)), now=3.0)
+        self.assertEqual(sorted(a._open), ["mid", "new"])
+        self.assertEqual([d["reason"] for d in a.take_dropped()], ["client_audio_cap"])
+        self.assertEqual(sum(e["bytes"] for e in a._open.values()), 160)
 
 
 class MetricsTests(unittest.TestCase):
@@ -348,6 +371,16 @@ class WebSocketAuthTests(unittest.TestCase):
             self.assertFalse(self.manager.is_ticket_client("old"))
         with self.client.websocket_connect("/ws/oldbad") as ws:
             self.assertEqual(self.auth(ws, server_key="wrong")["reason"], "Invalid server key")
+
+    def test_dropped_utterances_are_reported_to_the_plugin(self):
+        with self.client.websocket_connect("/ws/many") as ws:
+            self.auth(ws, ticket=make_ticket(now=pool_v2.time.time()))
+            for i in range(pool_v2.MAX_OPEN_UTTERANCES_PER_CLIENT + 1):
+                ws.send_bytes(frame(f"u{i}", header={"player": f"P{i}", "session_id": f"s{i}",
+                                                     "utterance_id": f"u{i}", "seq": 0}))
+            self.assertEqual(ws.receive_json(), {
+                "type": "processing_error", "reason": "too_many_open_utterances",
+                "utterance_id": "u0", "player": "P0", "session_id": "s0"})
 
     def test_binary_frame_before_auth_is_refused(self):
         with self.client.websocket_connect("/ws/early") as ws:

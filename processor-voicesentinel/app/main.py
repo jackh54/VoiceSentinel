@@ -310,6 +310,14 @@ class WebSocketManager:
             assembler = UtteranceAssembler(int(max_ms * PCM_BYTES_PER_MS))
             self._assemblers[client_id] = assembler
         pcm = assembler.add(frame)
+        for dropped in assembler.take_dropped():
+            await self.send_message(client_id, {
+                "type": "processing_error",
+                "reason": dropped["reason"],
+                "utterance_id": dropped["utterance_id"],
+                "player": dropped["player"] or client_id,
+                "session_id": dropped["session_id"] or client_id,
+            })
         if pcm is None:
             return
         header = frame.header

@@ -33,8 +33,14 @@ PCM_SAMPLE_RATE = 16000
 PCM_BYTES_PER_MS = PCM_SAMPLE_RATE * 2 / 1000.0
 
 # Open (not yet final) utterances one client may hold, and how long an unfinished one lives.
-MAX_OPEN_UTTERANCES_PER_CLIENT = 64
+# A plugin has one open utterance per speaking player at most a few at once; the caps bound
+# what one socket can make the processor hold.
+MAX_OPEN_UTTERANCES_PER_CLIENT = 4
 OPEN_UTTERANCE_TTL_SECONDS = 60.0
+# 30 s of audio in 20 ms frames. Tiny frames would otherwise cost far more memory than audio.
+MAX_FRAMES_PER_UTTERANCE = 1500
+# All open utterances of one client together, as a multiple of one utterance's cap.
+CLIENT_OPEN_BYTES_FACTOR = 2
 
 METRICS_WINDOW_SECONDS = 600.0
 METRICS_MAX_SAMPLES = 20000
@@ -188,13 +194,16 @@ def parse_audio_frame(data: bytes) -> AudioFrame:
     pcm = data[4 + header_len:]
     if len(pcm) % 2:
         raise FrameError("odd PCM length")
+    is_final = bool(flags & FRAME_FLAG_FINAL)
+    if not pcm and not is_final:
+        raise FrameError("empty frame")
     utterance_id = header.get("utterance_id")
     if not isinstance(utterance_id, str) or not utterance_id or len(utterance_id) > 128:
         raise FrameError("missing utterance_id")
     seq = header.get("seq")
     if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0 or seq > FRAME_MAX_SEQ:
         raise FrameError("bad seq")
-    return AudioFrame(bool(flags & FRAME_FLAG_FINAL), header, pcm, utterance_id, seq)
+    return AudioFrame(is_final, header, pcm, utterance_id, seq)
 
 
 def pcm_to_wav(pcm: bytes, sample_rate: int = PCM_SAMPLE_RATE) -> bytes:
@@ -208,11 +217,16 @@ def pcm_to_wav(pcm: bytes, sample_rate: int = PCM_SAMPLE_RATE) -> bytes:
 
 
 class UtteranceAssembler:
-    """Collects one client's binary frames per utterance and joins them in seq order."""
+    """Collects one client's binary frames per utterance and joins them in seq order.
+
+    Utterances it has to give up (too many open, too many bytes, too many frames, expired)
+    are listed by take_dropped() so the caller can tell the plugin."""
 
     def __init__(self, max_pcm_bytes: int):
         self.max_pcm_bytes = max_pcm_bytes
+        self.max_open_bytes = CLIENT_OPEN_BYTES_FACTOR * max_pcm_bytes
         self._open: dict[str, dict] = {}
+        self._dropped: list[dict] = []
 
     def add(self, frame: AudioFrame, now: Optional[float] = None) -> Optional[bytes]:
         """Returns the whole utterance's PCM when the frame is final, else None. Audio past
@@ -222,18 +236,49 @@ class UtteranceAssembler:
         entry = self._open.get(frame.utterance_id)
         if entry is None:
             if len(self._open) >= MAX_OPEN_UTTERANCES_PER_CLIENT:
-                oldest = min(self._open, key=lambda uid: self._open[uid]["started"])
-                del self._open[oldest]
-            entry = {"started": current, "frames": {}, "bytes": 0}
+                self._drop(self._oldest(), "too_many_open_utterances")
+            entry = {"started": current, "frames": {}, "bytes": 0, "header": frame.header}
             self._open[frame.utterance_id] = entry
         if frame.seq not in entry["frames"]:
+            if len(entry["frames"]) >= MAX_FRAMES_PER_UTTERANCE:
+                self._drop(frame.utterance_id, "too_many_frames")
+                return None
             entry["frames"][frame.seq] = frame.pcm
             entry["bytes"] += len(frame.pcm)
             self._trim(entry)
+            self._cap_open_bytes(frame.utterance_id)
         if not frame.is_final:
             return None
         del self._open[frame.utterance_id]
         return b"".join(entry["frames"][seq] for seq in sorted(entry["frames"]))
+
+    def take_dropped(self) -> list[dict]:
+        """[{utterance_id, reason, player, session_id}] given up since the last call."""
+        dropped, self._dropped = self._dropped, []
+        return dropped
+
+    def _oldest(self, exclude: Optional[str] = None) -> Optional[str]:
+        candidates = [uid for uid in self._open if uid != exclude]
+        return min(candidates, key=lambda uid: self._open[uid]["started"]) if candidates else None
+
+    def _drop(self, utterance_id: Optional[str], reason: str) -> None:
+        entry = self._open.pop(utterance_id, None) if utterance_id is not None else None
+        if entry is None:
+            return
+        header = entry["header"]
+        self._dropped.append({
+            "utterance_id": utterance_id,
+            "reason": reason,
+            "player": header.get("player") if isinstance(header.get("player"), str) else None,
+            "session_id": header.get("session_id") if isinstance(header.get("session_id"), str) else None,
+        })
+
+    def _cap_open_bytes(self, keep: str) -> None:
+        while sum(e["bytes"] for e in self._open.values()) > self.max_open_bytes:
+            oldest = self._oldest(exclude=keep)
+            if oldest is None:
+                return
+            self._drop(oldest, "client_audio_cap")
 
     def _trim(self, entry: dict) -> None:
         frames = entry["frames"]
@@ -247,7 +292,7 @@ class UtteranceAssembler:
 
     def _expire(self, now: float) -> None:
         for uid in [u for u, e in self._open.items() if now - e["started"] > OPEN_UTTERANCE_TTL_SECONDS]:
-            del self._open[uid]
+            self._drop(uid, "expired")
 
 
 def _percentile(sorted_values: list[float], pct: float) -> int:
