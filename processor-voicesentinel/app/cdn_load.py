@@ -9,6 +9,7 @@ import math
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from typing import Any, Optional
 
 from app.pool_v2 import pool_v2_settings
@@ -35,6 +36,8 @@ REASSIGN_MOVE_DELAY_MS = 2000
 REASSIGN_DRAIN_DELAY_MS = 30000
 REASSIGN_REBALANCE_DELAY_MS = 5000
 DRAIN_RETELL_SECONDS = 60
+# Command ids already run, so a resent command (its ack was lost) is acked again but not rerun.
+RUN_COMMAND_IDS_KEPT = 1000
 
 
 def _pool_load_block(config: dict) -> dict:
@@ -206,8 +209,9 @@ def _http_json(
         return 0, None
 
 
-async def post_load_report(ws_manager: Any, config: dict) -> Optional[dict]:
-    """Returns the Worker's response body ({ok, state, commands}) or None on failure."""
+async def post_load_report(ws_manager: Any, config: dict, ack_command_ids: Optional[list[int]] = None) -> Optional[dict]:
+    """Returns the Worker's response body ({ok, state, commands}) or None on failure.
+    ack_command_ids: commands from earlier replies that have been run; the Worker resends the rest."""
     settings = cdn_load_settings(config)
     if not settings:
         return None
@@ -231,6 +235,7 @@ async def post_load_report(ws_manager: Any, config: dict) -> Optional[dict]:
         # The Worker only assigns v2 plugins to processors that can check their tickets.
         "ticketAuth": ticket_key is not None,
         "timestamp": int(time.time()),
+        "ackCommandIds": list(ack_command_ids or []),
     }
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     # The report key is shared by every processor; the Worker needs this signature to accept a
@@ -363,6 +368,8 @@ class CdnLoadMonitor:
         self._drain_told_at: dict[str, float] = {}
         # Pool the Worker last said this processor is in; None until a pool v2 Worker answers.
         self._directory_pool: Optional[str] = None
+        self._pending_acks: list[int] = []
+        self._run_command_ids: deque = deque(maxlen=RUN_COMMAND_IDS_KEPT)
         self._task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -400,8 +407,11 @@ class CdnLoadMonitor:
             await asyncio.sleep(LOAD_REPORT_INTERVAL_SECONDS)
 
     async def _tick(self) -> None:
-        response = await post_load_report(self.ws_manager, self.config)
+        acks = list(self._pending_acks)
+        response = await post_load_report(self.ws_manager, self.config, acks)
         if response is not None:
+            # Delivered: the Worker marked these done. A failed report keeps them for the next one.
+            self._pending_acks = self._pending_acks[len(acks):]
             await self.apply_directory_response(response)
             if response.get("state") in ("draining", "disabled"):
                 return
@@ -432,7 +442,14 @@ class CdnLoadMonitor:
             await self._close_v1_clients()
         commands = response.get("commands")
         for command in commands if isinstance(commands, list) else []:
-            await self._run_command(command)
+            command_id = command.get("id") if isinstance(command, dict) else None
+            if isinstance(command_id, bool) or not isinstance(command_id, int):
+                await self._run_command(command)
+                continue
+            if command_id not in self._run_command_ids:
+                await self._run_command(command)
+                self._run_command_ids.append(command_id)
+            self._pending_acks.append(command_id)
         if response.get("state") in ("draining", "disabled"):
             await self._drain()
         else:

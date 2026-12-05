@@ -486,6 +486,43 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.sockets["t2"].sent, [])
         self.assertEqual(self.sockets["old"].sent, [])
 
+    def test_commands_are_acked_and_a_resent_one_is_not_run_twice(self):
+        move = {"type": "reassign", "fps": ["a" * 64], "reason": "move", "id": 41}
+        self.run_async(self.monitor.apply_directory_response({"state": "active", "commands": [move, {"type": "explode", "id": 42}]}))
+        self.assertEqual(len(self.sockets["t1"].sent), 1)
+        self.assertEqual(self.monitor._pending_acks, [41, 42])
+        self.run_async(self.monitor.apply_directory_response({"state": "active", "commands": [move]}))
+        self.assertEqual(len(self.sockets["t1"].sent), 1)
+        self.assertEqual(self.monitor._pending_acks, [41, 42, 41])
+
+    def test_tick_sends_acks_and_keeps_them_when_the_report_fails(self):
+        import app.cdn_load as cdn_load
+        sent, replies = [], []
+
+        def fake_http(method, url, bearer, body=None, timeout=10.0, extra_headers=None):
+            sent.append(json.loads(body)["ackCommandIds"])
+            return replies.pop(0)
+
+        cfg = {**main.config, "pool_server": True, "pool_server_load": {
+            "directory_load_url": "https://example.invalid/load", "report_key": "k",
+            "server_id": PID, "server_ip": "ws://x:1", "pool": "dedicated"}}
+        self.manager._processing_queue = asyncio.Queue()
+        monitor = CdnLoadMonitor(self.manager, cfg)
+        real = cdn_load._http_json
+        cdn_load._http_json = fake_http
+        try:
+            replies.extend([
+                (200, {"state": "active", "pool": "dedicated", "commands": [{"type": "reassign", "fps": [], "id": 7}]}),
+                (502, None),
+                (200, {"state": "active", "pool": "dedicated", "commands": []}),
+                (200, {"state": "active", "pool": "dedicated", "commands": []}),
+            ])
+            for _ in range(4):
+                self.run_async(monitor._tick())
+        finally:
+            cdn_load._http_json = real
+        self.assertEqual(sent, [[], [7], [7], []])
+
     def test_moving_into_a_ticket_only_pool_closes_server_key_clients(self):
         self.run_async(self.monitor.apply_directory_response({"ok": True, "state": "active", "pool": "dedicated"}))
         self.assertEqual(self.sockets["old"].closed, 1008)
