@@ -239,6 +239,16 @@ class ClientIpTests(unittest.TestCase):
         self.assertEqual(client_ip("127.0.0.1", "1.2.3.4", []), "127.0.0.1")
         self.assertEqual(client_ip("127.0.0.1", None, self.trusted), "127.0.0.1")
 
+    def test_connection_ip_reads_every_forwarded_for_line(self):
+        from types import SimpleNamespace
+        from starlette.datastructures import Headers
+        conn = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            headers=Headers(raw=[(b"x-forwarded-for", b"6.6.6.6"), (b"x-forwarded-for", b"1.2.3.4, 9.9.9.9")]))
+        self.assertEqual(main._connection_ip(conn), "9.9.9.9")
+        conn.headers = Headers(raw=[])
+        self.assertEqual(main._connection_ip(conn), "127.0.0.1")
+
 
 class FakeSocket:
     def __init__(self):

@@ -1184,7 +1184,10 @@ def _connection_ip(conn) -> str:
             peer = conn.client.host
     except Exception:
         peer = ""
-    return resolve_client_ip(peer, conn.headers.get("x-forwarded-for"), pool_v2["trusted_proxies"])
+    # Every X-Forwarded-For line, in order: the proxy's hop is the last value of the last line,
+    # and headers.get() would return only the first (client-written) one.
+    forwarded_for = ", ".join(conn.headers.getlist("x-forwarded-for")) or None
+    return resolve_client_ip(peer, forwarded_for, pool_v2["trusted_proxies"])
 
 
 async def _receive_message(websocket: WebSocket):
