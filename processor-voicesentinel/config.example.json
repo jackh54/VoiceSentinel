@@ -11,6 +11,11 @@
     "pool": "default",
     "_comment": "pool: 'default' for normal public processors, 'high_volume' for the big-server overflow processor (excluded from normal plugin selection)."
   },
+  "pool_v2": {
+    "ticket_key": "",
+    "trusted_proxies": [],
+    "_comment": "Pool v2 (plugin 3.12+). ticket_key: this processor's 64-hex key from the pandascript-api admin dashboard; plugins then connect with a Worker ticket instead of the pool server_key, and the license is not re-checked here. Empty = ticket auth off. Needs pool_server_load.server_id. trusted_proxies: IPs/CIDRs of a TLS proxy in front of this processor (e.g. [\"127.0.0.1\"] for Caddy on the same host); only then is X-Forwarded-For used for rate limits and the audit log."
+  },
   "server": {
     "host": "0.0.0.0",
     "port": 28472,

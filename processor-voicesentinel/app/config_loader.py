@@ -162,6 +162,7 @@ def get_default_config() -> Dict[str, Any]:
             "server_id": 0,
             "server_ip": "",
         },
+        "pool_v2": {"ticket_key": "", "trusted_proxies": []},
         "report_buffer": {
             "enabled": False,
             "path": "report_buffer/",

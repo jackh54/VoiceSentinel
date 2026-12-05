@@ -25,6 +25,13 @@ HEAVY_CLIENT_MIN_ENQUEUES = 20
 HEAVY_CLIENT_WINDOW_SECONDS = 120
 HEAVY_CLIENT_COOLDOWN_SECONDS = 300
 
+# Pool v2: the most a reassigned plugin waits (it picks a random delay up to this) before
+# asking the Worker for a new processor. Drains are spread wide so peers aren't hit at once.
+REASSIGN_MOVE_DELAY_MS = 2000
+REASSIGN_DRAIN_DELAY_MS = 30000
+REASSIGN_REBALANCE_DELAY_MS = 5000
+DRAIN_RETELL_SECONDS = 60
+
 
 def _pool_load_block(config: dict) -> dict:
     block = config.get("pool_server_load")
@@ -175,10 +182,11 @@ def _http_json(
         return 0, None
 
 
-async def post_load_report(ws_manager: Any, config: dict) -> bool:
+async def post_load_report(ws_manager: Any, config: dict) -> Optional[dict]:
+    """Returns the Worker's response body ({ok, state, commands}) or None on failure."""
     settings = cdn_load_settings(config)
     if not settings:
-        return False
+        return None
 
     metrics = compute_load_metrics(ws_manager, config)
     payload = {
@@ -191,8 +199,12 @@ async def post_load_report(ws_manager: Any, config: dict) -> bool:
         "processingQueueSize": metrics["processingQueueSize"],
         "queueMaxSize": metrics["queueMaxSize"],
         "queueUtilizationPercent": metrics["queueUtilizationPercent"],
+        "fingerprints": ws_manager.connected_fingerprints(),
+        "v2Clients": len(ws_manager.ticket_client_ids()),
+        "stages": ws_manager.stage_metrics.snapshot(),
+        "clientE2e": ws_manager.client_e2e.snapshot(),
     }
-    status, _ = await asyncio.to_thread(
+    status, body = await asyncio.to_thread(
         _http_json,
         "POST",
         settings["directory_load_url"],
@@ -207,9 +219,9 @@ async def post_load_report(ws_manager: Any, config: dict) -> bool:
             metrics["queueMaxSize"],
             metrics["cpuPercent"],
         )
-        return True
+        return body if isinstance(body, dict) else {}
     logger.warning("CDN load report failed HTTP %s", status or "error")
-    return False
+    return None
 
 
 def _parse_server_rows(rows: Any, self_server_ip: str) -> list[dict]:
@@ -314,6 +326,7 @@ class CdnLoadMonitor:
         self.config = config
         self._last_rebalance_at = 0.0
         self._last_heavy_move_at: dict[str, float] = {}
+        self._drain_told_at: dict[str, float] = {}
         self._task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -351,9 +364,66 @@ class CdnLoadMonitor:
             await asyncio.sleep(LOAD_REPORT_INTERVAL_SECONDS)
 
     async def _tick(self) -> None:
-        await post_load_report(self.ws_manager, self.config)
+        response = await post_load_report(self.ws_manager, self.config)
+        if response is not None:
+            await self.apply_directory_response(response)
+            if response.get("state") in ("draining", "disabled"):
+                return
         await self._maybe_move_heavy_clients()
         await self._maybe_rebalance()
+
+    async def apply_directory_response(self, response: dict) -> None:
+        """Run the Worker's commands and drain state. Old Workers send neither."""
+        commands = response.get("commands")
+        for command in commands if isinstance(commands, list) else []:
+            await self._run_command(command)
+        if response.get("state") in ("draining", "disabled"):
+            await self._drain()
+        else:
+            self._drain_told_at.clear()
+
+    async def _run_command(self, command: Any) -> None:
+        if not isinstance(command, dict) or command.get("type") != "reassign":
+            logger.warning("Ignoring unknown directory command: %s", command)
+            return
+        fps = command.get("fps")
+        if not isinstance(fps, list):
+            logger.warning("Ignoring reassign command without fps: %s", command)
+            return
+        reason = command.get("reason") if command.get("reason") in ("drain", "move", "rebalance", "load") else "move"
+        sent = 0
+        for client_id in self.ws_manager.ticket_client_ids_for_fps(fp for fp in fps if isinstance(fp, str)):
+            if await self.ws_manager.send_reassign(client_id, reason, REASSIGN_MOVE_DELAY_MS):
+                sent += 1
+        logger.info("Directory reassign (%s) sent to %s client(s)", reason, sent)
+
+    async def _drain(self) -> None:
+        """Ticket clients get reassign; v1 clients get the old rebalance and re-pick from a
+        list this processor is no longer in. Each client is told at most once a minute."""
+        now = time.monotonic()
+        told = 0
+        for client_id in list(self.ws_manager.active_connections):
+            if self.ws_manager.is_ticket_client(client_id):
+                if now - self.ws_manager.last_reassign_at(client_id) < DRAIN_RETELL_SECONDS:
+                    continue
+                if await self.ws_manager.send_reassign(client_id, "drain", REASSIGN_DRAIN_DELAY_MS):
+                    told += 1
+            else:
+                if now - self._drain_told_at.get(client_id, 0.0) < DRAIN_RETELL_SECONDS:
+                    continue
+                if await self.ws_manager.send_rebalance(
+                        client_id, {"reason": "drain", "serverLoad": 100, "bestOtherLoad": 0}):
+                    self._drain_told_at[client_id] = now
+                    told += 1
+        for client_id in [c for c in self._drain_told_at if c not in self.ws_manager.active_connections]:
+            del self._drain_told_at[client_id]
+        if told:
+            logger.info("Draining: told %s client(s) to move", told)
+
+    async def _signal_move(self, client_id: str, reason: str, delay_ms: int, legacy_payload: dict) -> bool:
+        if self.ws_manager.is_ticket_client(client_id):
+            return await self.ws_manager.send_reassign(client_id, reason, delay_ms)
+        return await self.ws_manager.send_rebalance(client_id, legacy_payload)
 
     async def _maybe_move_heavy_clients(self) -> None:
         settings = cdn_load_settings(self.config)
@@ -423,7 +493,7 @@ class CdnLoadMonitor:
                 "serverLoad": metrics["serverLoad"],
                 "bestOtherLoad": best_hv["serverLoad"],
             }
-            sent = await self.ws_manager.send_rebalance(client_id, payload)
+            sent = await self._signal_move(client_id, "load", 0, payload)
             if sent:
                 self._last_heavy_move_at[client_id] = now
                 logger.info(
@@ -472,7 +542,7 @@ class CdnLoadMonitor:
         client_ids.sort(key=lambda cid: (queued.get(cid, 0), -counts.get(cid, 0)))
         sent = 0
         for client_id in client_ids[:move_count]:
-            if await self.ws_manager.send_rebalance(client_id, payload):
+            if await self._signal_move(client_id, "rebalance", REASSIGN_REBALANCE_DELAY_MS, payload):
                 sent += 1
         if sent > 0:
             self._last_rebalance_at = now

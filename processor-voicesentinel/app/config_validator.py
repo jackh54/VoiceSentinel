@@ -1,4 +1,6 @@
+import ipaddress
 import logging
+import re
 from typing import Dict, Any, List, Tuple
 
 logger = logging.getLogger(__name__)
@@ -14,6 +16,7 @@ class ConfigValidator:
         self.errors = []
         self._validate_server(config)
         self._validate_pool_server(config)
+        self._validate_pool_v2(config)
         self._validate_transcription(config)
         self._validate_audio(config)
         self._validate_processing(config)
@@ -74,6 +77,35 @@ class ConfigValidator:
                     self.errors.append(
                         f"pool_server_load.server_id must be an integer, got: {type(server_id).__name__}"
                     )
+
+    def _validate_pool_v2(self, config: Dict[str, Any]):
+        block = config.get("pool_v2")
+        if block is None:
+            return
+        if not isinstance(block, dict):
+            self.errors.append(f"pool_v2 must be an object, got: {type(block).__name__}")
+            return
+        ticket_key = block.get("ticket_key", "")
+        if not isinstance(ticket_key, str):
+            self.errors.append(f"pool_v2.ticket_key must be a string, got: {type(ticket_key).__name__}")
+        elif ticket_key.strip():
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", ticket_key.strip()):
+                self.errors.append("pool_v2.ticket_key must be 64 hex characters (the processor's key from the admin dashboard)")
+            server_id = (config.get("pool_server_load") or {}).get("server_id")
+            try:
+                if int(server_id) <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                self.errors.append("pool_v2.ticket_key needs pool_server_load.server_id set to this processor's id")
+        proxies = block.get("trusted_proxies", [])
+        if not isinstance(proxies, list):
+            self.errors.append(f"pool_v2.trusted_proxies must be a list, got: {type(proxies).__name__}")
+            return
+        for proxy in proxies:
+            try:
+                ipaddress.ip_network(str(proxy).strip(), strict=False)
+            except ValueError:
+                self.errors.append(f"pool_v2.trusted_proxies has an invalid IP or CIDR: {proxy}")
 
     def _validate_transcription(self, config: Dict[str, Any]):
         transcription = config.get("transcription", {})

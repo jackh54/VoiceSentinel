@@ -40,6 +40,19 @@ from app.report_buffer import (
     check_evidence_rate_limits,
 )
 from app.cdn_load import CdnLoadMonitor, cdn_load_enabled, cdn_load_settings
+from app.pool_v2 import (
+    ClientE2eMetrics,
+    FrameError,
+    PCM_BYTES_PER_MS,
+    StageMetrics,
+    UtteranceAssembler,
+    client_ip as resolve_client_ip,
+    parse_audio_frame,
+    parse_client_metrics,
+    pcm_to_wav,
+    pool_v2_settings,
+    verify_ticket,
+)
 
 import sys
 
@@ -194,6 +207,13 @@ class WebSocketManager:
         self._queued_per_client = Counter()
         self._per_client_queue_max = 100
         self._max_job_age_seconds = 20.0
+        # Pool v2: clients that authenticated with a Worker ticket ({"fp", "pool"}).
+        self._ticket_clients = {}
+        self._session_settings = {}
+        self._assemblers = {}
+        self._last_reassign_at = {}
+        self.stage_metrics = StageMetrics()
+        self.client_e2e = ClientE2eMetrics()
 
     def note_enqueue(self, client_id: str) -> None:
         """Track recent queue submissions for high-volume client detection."""
@@ -232,6 +252,86 @@ class WebSocketManager:
             logger.warning("Rebalance send failed for %s: %s", client_id, e)
             self.disconnect(client_id, websocket)
             return False
+
+    def mark_ticket_client(self, client_id: str, fingerprint: str, pool: str) -> None:
+        self._ticket_clients[client_id] = {"fp": fingerprint, "pool": pool}
+
+    def is_ticket_client(self, client_id: str) -> bool:
+        return client_id in self._ticket_clients
+
+    def ticket_client_ids(self) -> list[str]:
+        return [cid for cid in self._ticket_clients if cid in self.active_connections]
+
+    def ticket_client_ids_for_fps(self, fps) -> list[str]:
+        wanted = set(fps)
+        return [cid for cid in self.ticket_client_ids() if self._ticket_clients[cid]["fp"] in wanted]
+
+    def connected_fingerprints(self) -> list[str]:
+        return sorted({fp for cid in self.active_connections if (fp := self.get_license_fingerprint(cid))})
+
+    def last_reassign_at(self, client_id: str) -> float:
+        return self._last_reassign_at.get(client_id, 0.0)
+
+    async def send_reassign(self, client_id: str, reason: str, delay_ms: int) -> bool:
+        """Tell a ticket client to ask the Worker for a new assignment. v1 clients never get
+        this; they get send_rebalance instead."""
+        if not self.is_ticket_client(client_id):
+            return False
+        websocket = self.active_connections.get(client_id)
+        if websocket is None:
+            return False
+        try:
+            await websocket.send_json({"type": "reassign", "reason": reason, "delay_ms": max(0, min(30000, int(delay_ms)))})
+        except Exception as e:
+            logger.warning("Reassign send failed for %s: %s", client_id, e)
+            self.disconnect(client_id, websocket)
+            return False
+        self._last_reassign_at[client_id] = time.monotonic()
+        return True
+
+    def set_session_settings(self, client_id: str, partial_match: bool, case_sensitive: bool) -> None:
+        self._session_settings[client_id] = {"partial_match": partial_match, "case_sensitive": case_sensitive}
+
+    def session_settings(self, client_id: str) -> dict:
+        return self._session_settings.get(client_id, {"partial_match": True, "case_sensitive": False})
+
+    async def process_audio_frame(self, client_id: str, data: bytes, received_at: float) -> None:
+        """Binary audio (v2): frames of one utterance are joined in seq order and the final
+        one enters the same queue, caps and stale-drop as a JSON final chunk."""
+        try:
+            frame = parse_audio_frame(data)
+        except FrameError as e:
+            logger.warning("Bad audio frame from %s: %s", client_id, e)
+            await self.send_message(client_id, {"type": "error", "reason": "bad_frame"})
+            return
+        assembler = self._assemblers.get(client_id)
+        if assembler is None:
+            max_ms = self.config.get("audio", {}).get("max_audio_length_ms", 30000)
+            assembler = UtteranceAssembler(int(max_ms * PCM_BYTES_PER_MS))
+            self._assemblers[client_id] = assembler
+        pcm = assembler.add(frame)
+        if pcm is None:
+            return
+        header = frame.header
+        player_name = header.get("player") if isinstance(header.get("player"), str) else client_id
+        session_id = header.get("session_id") if isinstance(header.get("session_id"), str) else client_id
+        language_hint = header.get("detected_language")
+        if language_hint is not None and not isinstance(language_hint, str):
+            language_hint = str(language_hint)
+        profanity_words, language_word_lists = self.resolve_client_word_lists(client_id, None, None)
+        settings = self.session_settings(client_id)
+        await self._enqueue_final(
+            client_id,
+            pcm_to_wav(pcm),
+            profanity_words,
+            player_name,
+            session_id,
+            language_word_lists,
+            settings["partial_match"],
+            settings["case_sensitive"],
+            language_hint,
+            received_at,
+        )
 
     async def initialize(self, config):
         self.config = config
@@ -321,6 +421,10 @@ class WebSocketManager:
         self._license_fingerprints.pop(client_id, None)
         self._license_plain.pop(client_id, None)
         self._auth_server_keys.pop(client_id, None)
+        self._ticket_clients.pop(client_id, None)
+        self._session_settings.pop(client_id, None)
+        self._assemblers.pop(client_id, None)
+        self._last_reassign_at.pop(client_id, None)
         self.active_connections.pop(client_id, None)
         self.audio_buffers.pop(client_id, None)
         self.buffer_metadata.pop(client_id, None)
@@ -419,10 +523,35 @@ class WebSocketManager:
         case_sensitive: bool = False,
         language_hint: str = None,
     ):
+        final_audio = self.audio_buffers.get(client_id, b'') + audio_data
+        self.audio_buffers[client_id] = b''
+        await self._enqueue_final(
+            client_id,
+            final_audio,
+            profanity_words,
+            player_name,
+            session_id,
+            language_word_lists,
+            partial_match,
+            case_sensitive,
+            language_hint,
+            time.monotonic(),
+        )
+
+    async def _enqueue_final(
+        self,
+        client_id: str,
+        final_audio: bytes,
+        profanity_words: list,
+        player_name: Optional[str],
+        session_id: Optional[str],
+        language_word_lists: Optional[dict],
+        partial_match: bool,
+        case_sensitive: bool,
+        language_hint: Optional[str],
+        received_at: float,
+    ):
         try:
-            final_audio = self.audio_buffers.get(client_id, b'') + audio_data
-            self.audio_buffers[client_id] = b''
-            
             if not self._should_process_audio(final_audio):
                 await self.send_message(client_id, {
                     "type": "final_transcript",
@@ -445,6 +574,7 @@ class WebSocketManager:
                 "partial_match": partial_match,
                 "case_sensitive": case_sensitive,
                 "language_hint": language_hint,
+                "received_at": received_at,
                 "enqueued_at": time.monotonic(),
             }
             try:
@@ -535,6 +665,8 @@ class WebSocketManager:
         partial_match: bool = True,
         case_sensitive: bool = False,
         language_hint: str = None,
+        received_at: Optional[float] = None,
+        enqueued_at: Optional[float] = None,
     ):
         processing_start_time = time.monotonic()
         self.console_status.increment_processing()
@@ -546,8 +678,10 @@ class WebSocketManager:
             
             stt_start = time.monotonic()
             async with self._stt_semaphore:
+                stt_slot_at = time.monotonic()
                 transcript, detected_language = await self.transcriber.transcribe(audio_data)
-            stt_time_ms = max(0, int((time.monotonic() - stt_start) * 1000))
+            stt_done_at = time.monotonic()
+            stt_time_ms = max(0, int((stt_done_at - stt_start) * 1000))
 
             if client_id not in self.active_connections:
                 return
@@ -633,6 +767,12 @@ class WebSocketManager:
                 response_data["audio_data"] = base64.b64encode(audio_data).decode("utf-8")
             
             await self.send_message(client_id, response_data)
+            if received_at is not None and enqueued_at is not None:
+                self.stage_metrics.record(
+                    (stt_slot_at - enqueued_at) * 1000,
+                    (stt_done_at - stt_slot_at) * 1000,
+                    (time.monotonic() - received_at) * 1000,
+                )
             self.console_status.increment_processed()
             if self.config.get("report_buffer", {}).get("enabled"):
                 fp_rb = self.get_license_fingerprint(client_id)
@@ -718,6 +858,8 @@ class WebSocketManager:
                         bool(job.get("partial_match", True)),
                         bool(job.get("case_sensitive", False)),
                         job.get("language_hint"),
+                        job.get("received_at"),
+                        job.get("enqueued_at"),
                     )
                 finally:
                     self._processing_queue.task_done()
@@ -829,6 +971,7 @@ async def lifespan(app: FastAPI):
 
 config = load_config()
 license_verifier = LicenseVerifier(config)
+pool_v2 = pool_v2_settings(config)
 
 app = FastAPI(
     title="VoiceSentinel Processor",
@@ -895,12 +1038,7 @@ async def report_evidence(
     fp_ev, _plain = license_from_auth_payload({"license_key": license_key.strip()})
     if not fp_ev:
         raise HTTPException(status_code=403, detail="Invalid license key")
-    client_ip = ""
-    try:
-        if request.client and request.client.host:
-            client_ip = request.client.host
-    except Exception:
-        client_ip = ""
+    client_ip = _connection_ip(request)
     if not await check_evidence_rate_limits(fp_ev, client_ip):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
     await _enforce_license_http(license_key.strip(), fp_ev, client_ip, "report_evidence")
@@ -943,12 +1081,7 @@ async def report_audio(
     fp_ev, _plain = license_from_auth_payload({"license_key": license_key.strip()})
     if not fp_ev:
         raise HTTPException(status_code=403, detail="Invalid license key")
-    client_ip = ""
-    try:
-        if request.client and request.client.host:
-            client_ip = request.client.host
-    except Exception:
-        client_ip = ""
+    client_ip = _connection_ip(request)
     if not await check_evidence_rate_limits(fp_ev, client_ip):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
     await _enforce_license_http(license_key.strip(), fp_ev, client_ip, "report_audio")
@@ -993,6 +1126,9 @@ async def get_stats():
             if ws_manager.console_status
             else 0
         ),
+        "v2_clients": len(ws_manager.ticket_client_ids()),
+        "stages": ws_manager.stage_metrics.snapshot(),
+        "client_e2e": ws_manager.client_e2e.snapshot(),
     }
 
 AUTH_TIMEOUT_SECONDS = 10.0
@@ -1019,10 +1155,123 @@ def _note_auth_failure(remote_ip: str) -> None:
     _auth_failures.setdefault(remote_ip, deque()).append(time.monotonic())
 
 
-async def _reject_auth(websocket: WebSocket, reason: str) -> None:
+async def _reject_auth(websocket: WebSocket, reason: str, code: int = 1000) -> None:
     # Sent on the socket itself: an unauthenticated socket is never in active_connections.
     await websocket.send_json({"type": "auth_failed", "reason": reason})
-    await websocket.close()
+    await websocket.close(code=code)
+
+
+AUTH_SUCCESS_MESSAGE = {
+    "type": "auth_success",
+    "protocol": 2,
+    "capabilities": ["binary_audio_v1", "reassign", "client_metrics"],
+}
+
+
+def _own_processor_id() -> int:
+    raw = (config.get("pool_server_load") or {}).get("server_id")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _connection_ip(conn) -> str:
+    """Client IP for rate limits and audit; trusts X-Forwarded-For only from pool_v2.trusted_proxies."""
+    peer = ""
+    try:
+        if conn.client and conn.client.host:
+            peer = conn.client.host
+    except Exception:
+        peer = ""
+    return resolve_client_ip(peer, conn.headers.get("x-forwarded-for"), pool_v2["trusted_proxies"])
+
+
+async def _receive_message(websocket: WebSocket):
+    """A JSON text frame as a dict, or a binary frame as bytes."""
+    message = await websocket.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000))
+    if message.get("bytes") is not None:
+        return message["bytes"]
+    return json.loads(message.get("text") or "")
+
+
+def _parse_match_flags(data: dict) -> tuple[bool, bool]:
+    partial_match = data.get("partial_match", True)
+    case_sensitive = data.get("case_sensitive", False)
+    return (True if partial_match is None else bool(partial_match),
+            False if case_sensitive is None else bool(case_sensitive))
+
+
+def _parse_word_list_fields(data: dict):
+    raw_profanity_words = data.get("profanity_words") if "profanity_words" in data else None
+    raw_language_word_lists = data.get("language_word_lists") if "language_word_lists" in data else None
+    if isinstance(raw_profanity_words, str):
+        try:
+            raw_profanity_words = json.loads(raw_profanity_words)
+        except Exception:
+            raw_profanity_words = []
+    if raw_profanity_words is not None and not isinstance(raw_profanity_words, list):
+        raw_profanity_words = []
+    if isinstance(raw_language_word_lists, str):
+        try:
+            raw_language_word_lists = json.loads(raw_language_word_lists)
+        except Exception:
+            raw_language_word_lists = {}
+    if raw_language_word_lists is not None and not isinstance(raw_language_word_lists, dict):
+        raw_language_word_lists = {}
+    return raw_profanity_words, raw_language_word_lists
+
+
+async def _authenticate_ticket(websocket: WebSocket, client_id: str, data: dict, remote_ip: str) -> bool:
+    """Pool v2 auth: the Worker already checked the license when it issued the ticket, so
+    there is no server key and no license call here. Returns True when authenticated."""
+    fingerprint, license_plain = license_from_auth_payload(data)
+    if _auth_failures_recent(remote_ip) >= AUTH_FAILURES_PER_MINUTE:
+        await _reject_auth(websocket, "Too many failed attempts, try again later", code=1008)
+        return False
+    result = verify_ticket(data.get("ticket"), pool_v2["ticket_key"], _own_processor_id(), fingerprint)
+    if not result.ok:
+        pool_audit_emit(
+            config, "auth_failed", client_id, fingerprint, remote_ip=remote_ip, reason=result.reason)
+        _note_auth_failure(remote_ip)
+        await _reject_auth(websocket, result.reason, code=1008)
+        return False
+    client_version = str(data.get("client_version") or "")
+    client_state = str(data.get("client_state") or "")
+    expected_sig = client_handshake_signature(
+        effective_server_key(config), license_plain, license_verifier.product_id, client_version)
+    client_integrity = classify_client_integrity(expected_sig, str(data.get("client_sig") or ""))
+    if not ws_manager.register(client_id, websocket):
+        logger.warning("Refused second connection for client id %s from %s", client_id, remote_ip or "?")
+        pool_audit_emit(
+            config, "auth_failed", client_id, fingerprint, remote_ip=remote_ip, reason="client_id_in_use")
+        await _reject_auth(websocket, "Client id already connected")
+        return False
+    ws_manager.set_client_license(client_id, fingerprint, license_plain)
+    ws_manager.set_auth_server_key(client_id, "")
+    ws_manager.mark_ticket_client(client_id, fingerprint, result.pool)
+    pool_audit_emit(
+        config,
+        "auth_success",
+        client_id,
+        fingerprint,
+        remote_ip=remote_ip,
+        auth="ticket",
+        pool=result.pool,
+        client_integrity=client_integrity,
+        client_version=client_version,
+        client_state=client_state,
+    )
+    if client_integrity != "ok" or client_state not in ("", "armed"):
+        logger.warning(
+            "Client integrity '%s' state '%s' for %s from %s (version=%s) — possible tampered/cracked client",
+            client_integrity, client_state or "?", fingerprint[:12] or "<none>",
+            remote_ip or "?", client_version or "?",
+        )
+    await ws_manager.send_message(client_id, AUTH_SUCCESS_MESSAGE)
+    return True
 
 
 @app.websocket("/ws/{client_id}")
@@ -1034,28 +1283,34 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
     try:
         while True:
             if authenticated:
-                data = await websocket.receive_json()
+                data = await _receive_message(websocket)
             else:
                 try:
                     data = await asyncio.wait_for(
-                        websocket.receive_json(), timeout=max(0.0, auth_deadline - time.monotonic()))
+                        _receive_message(websocket), timeout=max(0.0, auth_deadline - time.monotonic()))
                 except asyncio.TimeoutError:
                     await websocket.close(code=1008)
                     return
+            if isinstance(data, bytes):
+                if not authenticated:
+                    await websocket.close(code=1008)
+                    return
+                await ws_manager.process_audio_frame(client_id, data, time.monotonic())
+                continue
             message_type = data.get("type", "")
             
-            if message_type == "auth" and not authenticated:
+            if message_type == "auth" and not authenticated and "ticket" in data:
+                authenticated = await _authenticate_ticket(websocket, client_id, data, _connection_ip(websocket))
+                if not authenticated:
+                    return
+
+            elif message_type == "auth" and not authenticated:
                 server_key = data.get("server_key", "")
                 expected_key = effective_server_key(config)
 
                 fingerprint, license_plain = license_from_auth_payload(data)
 
-                remote_ip = ""
-                try:
-                    if websocket.client and websocket.client.host:
-                        remote_ip = websocket.client.host
-                except Exception:
-                    remote_ip = ""
+                remote_ip = _connection_ip(websocket)
 
                 if not expected_key:
                     pool_audit_emit(
@@ -1155,7 +1410,7 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                             client_integrity, client_state or "?", fingerprint[:12] or "<none>",
                             remote_ip or "?", client_version or "?",
                         )
-                    await ws_manager.send_message(client_id, {"type": "auth_success"})
+                    await ws_manager.send_message(client_id, AUTH_SUCCESS_MESSAGE)
                 else:
                     pool_audit_emit(
                         config,
@@ -1169,41 +1424,31 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                     await _reject_auth(websocket, "Invalid server key")
                     return
                     
+            elif message_type == "session_config" and authenticated:
+                raw_profanity_words, raw_language_word_lists = _parse_word_list_fields(data)
+                ws_manager.resolve_client_word_lists(
+                    client_id,
+                    raw_profanity_words if raw_profanity_words is not None else [],
+                    raw_language_word_lists if raw_language_word_lists is not None else {},
+                )
+                partial_match, case_sensitive = _parse_match_flags(data)
+                ws_manager.set_session_settings(client_id, partial_match, case_sensitive)
+
+            elif message_type == "client_metrics" and authenticated:
+                values = parse_client_metrics(data)
+                if values is not None:
+                    ws_manager.client_e2e.record(client_id, values)
+
             elif message_type == "audio_chunk" and authenticated:
-                import base64
                 audio_b64 = data.get("audio_data", "")
-                raw_profanity_words = data.get("profanity_words") if "profanity_words" in data else None
-                raw_language_word_lists = data.get("language_word_lists") if "language_word_lists" in data else None
+                raw_profanity_words, raw_language_word_lists = _parse_word_list_fields(data)
                 player_name = data.get("player", client_id)
                 session_id = data.get("session_id", client_id)
                 is_final = data.get("is_final", False)
-                partial_match = data.get("partial_match", True)
-                case_sensitive = data.get("case_sensitive", False)
-                if partial_match is None:
-                    partial_match = True
-                if case_sensitive is None:
-                    case_sensitive = False
-                partial_match = bool(partial_match)
-                case_sensitive = bool(case_sensitive)
+                partial_match, case_sensitive = _parse_match_flags(data)
                 language_hint = data.get("detected_language")
                 if language_hint is not None and not isinstance(language_hint, str):
                     language_hint = str(language_hint)
-
-                if isinstance(raw_profanity_words, str):
-                    try:
-                        raw_profanity_words = json.loads(raw_profanity_words)
-                    except Exception:
-                        raw_profanity_words = []
-                if raw_profanity_words is not None and not isinstance(raw_profanity_words, list):
-                    raw_profanity_words = []
-
-                if isinstance(raw_language_word_lists, str):
-                    try:
-                        raw_language_word_lists = json.loads(raw_language_word_lists)
-                    except Exception:
-                        raw_language_word_lists = {}
-                if raw_language_word_lists is not None and not isinstance(raw_language_word_lists, dict):
-                    raw_language_word_lists = {}
 
                 profanity_words, language_word_lists = ws_manager.resolve_client_word_lists(
                     client_id,
