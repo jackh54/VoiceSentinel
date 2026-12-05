@@ -222,12 +222,12 @@ class AssemblerTests(unittest.TestCase):
 
     def test_total_open_bytes_per_client_are_capped(self):
         a = UtteranceAssembler(max_pcm_bytes=100)
-        a.add(parse_audio_frame(frame("old", pcm=b"." * 100)), now=1.0)
-        a.add(parse_audio_frame(frame("mid", pcm=b"." * 100)), now=2.0)
-        a.add(parse_audio_frame(frame("new", pcm=b"." * 60)), now=3.0)
-        self.assertEqual(sorted(a._open), ["mid", "new"])
+        for i, uid in enumerate(["old", "b", "c", "d"]):
+            a.add(parse_audio_frame(frame(uid, pcm=b"." * 100)), now=1.0 + i)
+        a.add(parse_audio_frame(frame("new", pcm=b"." * 60)), now=9.0)
+        self.assertEqual(sorted(a._open), ["b", "c", "d", "new"])
         self.assertEqual([d["reason"] for d in a.take_dropped()], ["client_audio_cap"])
-        self.assertEqual(sum(e["bytes"] for e in a._open.values()), 160)
+        self.assertEqual(sum(e["bytes"] for e in a._open.values()), 360)
 
 
 class MetricsTests(unittest.TestCase):

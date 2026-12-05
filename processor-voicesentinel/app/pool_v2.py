@@ -33,14 +33,14 @@ PCM_SAMPLE_RATE = 16000
 PCM_BYTES_PER_MS = PCM_SAMPLE_RATE * 2 / 1000.0
 
 # Open (not yet final) utterances one client may hold, and how long an unfinished one lives.
-# A plugin has one open utterance per speaking player at most a few at once; the caps bound
-# what one socket can make the processor hold.
-MAX_OPEN_UTTERANCES_PER_CLIENT = 4
+# One socket carries a whole Minecraft server, with one open utterance per player speaking
+# right now, so this is sized for a busy server; the byte cap below is the memory bound.
+MAX_OPEN_UTTERANCES_PER_CLIENT = 32
 OPEN_UTTERANCE_TTL_SECONDS = 60.0
 # 30 s of audio in 20 ms frames. Tiny frames would otherwise cost far more memory than audio.
 MAX_FRAMES_PER_UTTERANCE = 1500
 # All open utterances of one client together, as a multiple of one utterance's cap.
-CLIENT_OPEN_BYTES_FACTOR = 2
+CLIENT_OPEN_BYTES_FACTOR = 4
 
 METRICS_WINDOW_SECONDS = 600.0
 METRICS_MAX_SAMPLES = 20000
