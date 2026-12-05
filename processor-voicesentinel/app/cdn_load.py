@@ -38,13 +38,30 @@ def _pool_load_block(config: dict) -> dict:
     return block if isinstance(block, dict) else {}
 
 
+# Pool v2 pools: only plugins with a Worker ticket may connect. The shared pool server_key is
+# in every plugin jar, so accepting it here would let anyone onto Dedicated capacity.
+TICKET_ONLY_POOLS = ("standard", "dedicated")
+
+
 def _parse_pool_name(value: Any) -> str:
     if not isinstance(value, str):
         return "default"
     normalized = value.strip().lower()
     if normalized in ("high_volume", "overflow", "big"):
         return "high_volume"
+    if normalized in TICKET_ONLY_POOLS:
+        return normalized
     return "default"
+
+
+def configured_pool(config: dict) -> str:
+    return _parse_pool_name(_pool_load_block(config).get("pool"))
+
+
+def requires_ticket(directory_pool: Optional[str], config: dict) -> bool:
+    """The pool the Worker last reported wins; before that (or with an old Worker) the config's."""
+    pool = directory_pool if directory_pool is not None else configured_pool(config)
+    return pool in TICKET_ONLY_POOLS
 
 
 def cdn_load_settings(config: dict) -> Optional[dict[str, Any]]:
@@ -66,7 +83,7 @@ def cdn_load_settings(config: dict) -> Optional[dict[str, Any]]:
         "report_key": report_key,
         "server_id": server_id,
         "server_ip": server_ip,
-        "pool": _parse_pool_name(block.get("pool")),
+        "pool": configured_pool(config),
     }
 
 
@@ -376,6 +393,10 @@ class CdnLoadMonitor:
         await self._maybe_move_heavy_clients()
         await self._maybe_rebalance()
 
+    @property
+    def directory_pool(self) -> Optional[str]:
+        return self._directory_pool
+
     def runs_own_balancing(self) -> bool:
         """Processor-side rebalance and heavy-client moves are only for the legacy default pool.
         Pool v2 pools are balanced by the Worker's assignment; old Workers send no pool, so the
@@ -390,6 +411,8 @@ class CdnLoadMonitor:
         pool = response.get("pool")
         if isinstance(pool, str) and pool:
             self._directory_pool = pool
+        if requires_ticket(self._directory_pool, self.config):
+            await self._close_v1_clients()
         commands = response.get("commands")
         for command in commands if isinstance(commands, list) else []:
             await self._run_command(command)
@@ -412,6 +435,15 @@ class CdnLoadMonitor:
             if await self.ws_manager.send_reassign(client_id, reason, REASSIGN_MOVE_DELAY_MS):
                 sent += 1
         logger.info("Directory reassign (%s) sent to %s client(s)", reason, sent)
+
+    async def _close_v1_clients(self) -> None:
+        """A processor moved into a ticket-only pool drops the server-key clients it still has;
+        old plugins then re-pick from the legacy list, which no longer lists it."""
+        v1_clients = [c for c in list(self.ws_manager.active_connections) if not self.ws_manager.is_ticket_client(c)]
+        for client_id in v1_clients:
+            await self.ws_manager.close_client(client_id, 1008)
+        if v1_clients:
+            logger.info("Ticket-only pool: closed %s server-key client(s)", len(v1_clients))
 
     async def _drain(self) -> None:
         """Ticket clients get reassign; v1 clients get the old rebalance and re-pick from a

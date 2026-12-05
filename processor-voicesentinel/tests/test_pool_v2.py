@@ -276,9 +276,13 @@ class ClientIpTests(unittest.TestCase):
 class FakeSocket:
     def __init__(self):
         self.sent = []
+        self.closed = None
 
     async def send_json(self, message):
         self.sent.append(message)
+
+    async def close(self, code=1000):
+        self.closed = code
 
 
 def fresh_manager():
@@ -372,6 +376,39 @@ class WebSocketAuthTests(unittest.TestCase):
         with self.client.websocket_connect("/ws/oldbad") as ws:
             self.assertEqual(self.auth(ws, server_key="wrong")["reason"], "Invalid server key")
 
+    def test_server_key_refused_in_ticket_only_pools(self):
+        old_monitor = main.cdn_load_monitor
+        try:
+            for pool, refused in [("standard", True), ("dedicated", True), ("legacy-default", False), ("legacy-hv", False)]:
+                with self.subTest(pool):
+                    main.cdn_load_monitor = CdnLoadMonitor(self.manager, main.config)
+                    asyncio.run(main.cdn_load_monitor.apply_directory_response({"pool": pool}))
+                    with self.client.websocket_connect(f"/ws/v1-{pool}") as ws:
+                        reply = self.auth(ws, server_key=V1_SERVER_KEY)
+                        if refused:
+                            self.assertEqual(reply, {"type": "auth_failed", "reason": "ticket_required"})
+                            with self.assertRaises(WebSocketDisconnect) as closed:
+                                ws.receive_json()
+                            self.assertEqual(closed.exception.code, 1008)
+                        else:
+                            self.assertEqual(reply["type"], "auth_success")
+                    with self.client.websocket_connect(f"/ws/t-{pool}") as ws:
+                        self.assertEqual(self.auth(ws, ticket=make_ticket(now=pool_v2.time.time()))["type"], "auth_success")
+        finally:
+            main.cdn_load_monitor = old_monitor
+
+    def test_config_pool_decides_before_the_worker_answers(self):
+        load = main.config["pool_server_load"]
+        old_monitor = main.cdn_load_monitor
+        main.cdn_load_monitor = None
+        try:
+            load["pool"] = "dedicated"
+            with self.client.websocket_connect("/ws/v1-config") as ws:
+                self.assertEqual(self.auth(ws, server_key=V1_SERVER_KEY)["reason"], "ticket_required")
+        finally:
+            load.pop("pool", None)
+            main.cdn_load_monitor = old_monitor
+
     def test_dropped_utterances_are_reported_to_the_plugin(self):
         with self.client.websocket_connect("/ws/many") as ws:
             self.auth(ws, ticket=make_ticket(now=pool_v2.time.time()))
@@ -448,6 +485,13 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.sockets["t1"].sent, [{"type": "reassign", "reason": "move", "delay_ms": 2000}])
         self.assertEqual(self.sockets["t2"].sent, [])
         self.assertEqual(self.sockets["old"].sent, [])
+
+    def test_moving_into_a_ticket_only_pool_closes_server_key_clients(self):
+        self.run_async(self.monitor.apply_directory_response({"ok": True, "state": "active", "pool": "dedicated"}))
+        self.assertEqual(self.sockets["old"].closed, 1008)
+        self.assertNotIn("old", self.manager.active_connections)
+        self.assertEqual({c for c in ("t1", "t2") if c in self.manager.active_connections}, {"t1", "t2"})
+        self.assertIsNone(self.sockets["t1"].closed)
 
     def test_unknown_and_malformed_commands_are_ignored(self):
         self.run_async(self.monitor.apply_directory_response(

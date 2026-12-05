@@ -39,7 +39,7 @@ from app.report_buffer import (
     sanitize_seconds_seconds,
     check_evidence_rate_limits,
 )
-from app.cdn_load import CdnLoadMonitor, cdn_load_enabled, cdn_load_settings
+from app.cdn_load import CdnLoadMonitor, cdn_load_enabled, cdn_load_settings, requires_ticket
 from app.pool_v2 import (
     ClientE2eMetrics,
     FrameError,
@@ -466,6 +466,16 @@ class WebSocketManager:
             return cached.get("profanity_words", []), cached.get("language_word_lists", {})
         return [], {}
     
+    async def close_client(self, client_id: str, code: int) -> None:
+        websocket = self.active_connections.get(client_id)
+        if websocket is None:
+            return
+        self.disconnect(client_id, websocket)
+        try:
+            await websocket.close(code=code)
+        except Exception as e:
+            logger.warning("Close failed for %s: %s", client_id, e)
+
     async def send_message(self, client_id: str, message: dict):
         websocket = self.active_connections.get(client_id)
         if websocket is None:
@@ -1322,6 +1332,12 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                 fingerprint, license_plain = license_from_auth_payload(data)
 
                 remote_ip = _connection_ip(websocket)
+
+                if requires_ticket(cdn_load_monitor.directory_pool if cdn_load_monitor else None, config):
+                    pool_audit_emit(
+                        config, "auth_failed", client_id, fingerprint, remote_ip=remote_ip, reason="ticket_required")
+                    await _reject_auth(websocket, "ticket_required", code=1008)
+                    return
 
                 if not expected_key:
                     pool_audit_emit(
