@@ -117,6 +117,12 @@ class TicketTests(unittest.TestCase):
         self.assertEqual(self.verify(VECTOR["ticket"], fp=other_fp).reason, "ticket_invalid")
         self.assertEqual(self.verify(VECTOR["ticket"], fp="").reason, "ticket_invalid")
 
+    def test_non_ascii_or_newline_in_a_part_is_invalid_not_an_exception(self):
+        _, payload, sig = VECTOR["ticket"].split(".")
+        for bad in [f"v1.{payload}é.{sig}", f"v1.é.{sig}", f"v1.{payload}\n.{sig}", f"v1.{payload}.{sig}\n", f"v1.{payload}.{sig}é"]:
+            with self.subTest(ticket=bad[-12:]):
+                self.assertEqual(self.verify(bad).reason, "ticket_invalid")
+
     def test_no_ticket_key_configured(self):
         self.assertEqual(verify_ticket(VECTOR["ticket"], None, PID, FP, self.now).reason, "ticket_invalid")
         self.assertEqual(verify_ticket(VECTOR["ticket"], b"", PID, FP, self.now).reason, "ticket_invalid")
@@ -292,6 +298,23 @@ class WebSocketAuthTests(unittest.TestCase):
                         ws.receive_json()
                     self.assertEqual(closed.exception.code, 1008)
                 self.assertNotIn(reason, self.manager.active_connections)
+
+    def test_non_ascii_ticket_is_refused_audited_and_counted(self):
+        audits = []
+        real_emit = main.pool_audit_emit
+        main.pool_audit_emit = lambda cfg, event, cid, fp, **kw: audits.append((event, kw.get("reason")))
+        try:
+            with self.client.websocket_connect("/ws/nonascii") as ws:
+                _, payload, sig = VECTOR["ticket"].split(".")
+                reply = self.auth(ws, ticket=f"v1.{payload}é.{sig}")
+                self.assertEqual(reply, {"type": "auth_failed", "reason": "ticket_invalid"})
+                with self.assertRaises(WebSocketDisconnect) as closed:
+                    ws.receive_json()
+                self.assertEqual(closed.exception.code, 1008)
+        finally:
+            main.pool_audit_emit = real_emit
+        self.assertIn(("auth_failed", "ticket_invalid"), audits)
+        self.assertEqual(sum(main._auth_failures_recent(ip) for ip in list(main._auth_failures)), 1)
 
     def test_ticket_auth_off_without_ticket_key(self):
         old = main.pool_v2

@@ -67,7 +67,7 @@ def ticket_key_for_processor(master_secret: bytes, processor_id: int) -> bytes:
 
 
 def _b64url_decode(part: str) -> bytes:
-    if not part or not _B64URL.match(part):
+    if not part or not _B64URL.fullmatch(part):
         raise ValueError("not base64url")
     return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
 
@@ -114,6 +114,10 @@ def verify_ticket(
     if len(parts) != 3 or parts[0] != TICKET_PREFIX:
         return TicketResult(False, "ticket_invalid")
     _, payload_part, sig_part = parts
+    # Checked before the HMAC: a non-ASCII payload would otherwise raise on .encode("ascii")
+    # and drop the socket without an audit entry or a counted failure.
+    if not _B64URL.fullmatch(payload_part):
+        return TicketResult(False, "ticket_invalid")
     try:
         sig = _b64url_decode(sig_part)
     except (ValueError, binascii.Error):
