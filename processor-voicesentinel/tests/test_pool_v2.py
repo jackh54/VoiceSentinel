@@ -589,6 +589,14 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(sent["v2Clients"], 2)
         self.assertIn("queueMsP95", sent["stages"])
         self.assertEqual(sent["clientE2e"]["samples"], 0)
+        self.assertIs(sent["ticketAuth"], True)
+
+        cdn_load._http_json = fake_http
+        try:
+            self.run_async(cdn_load.post_load_report(self.manager, {**cfg, "pool_v2": {"ticket_key": ""}}))
+        finally:
+            cdn_load._http_json = real
+        self.assertIs(sent["ticketAuth"], False)
 
 
 class ConfigTests(unittest.TestCase):

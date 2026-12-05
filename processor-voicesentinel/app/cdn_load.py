@@ -9,6 +9,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Optional
 
+from app.pool_v2 import pool_v2_settings
+
 logger = logging.getLogger(__name__)
 
 LOAD_REPORT_INTERVAL_SECONDS = 10
@@ -220,6 +222,8 @@ async def post_load_report(ws_manager: Any, config: dict) -> Optional[dict]:
         "v2Clients": len(ws_manager.ticket_client_ids()),
         "stages": ws_manager.stage_metrics.snapshot(),
         "clientE2e": ws_manager.client_e2e.snapshot(),
+        # The Worker only assigns v2 plugins to processors that can check their tickets.
+        "ticketAuth": pool_v2_settings(config)["ticket_key"] is not None,
     }
     status, body = await asyncio.to_thread(
         _http_json,
