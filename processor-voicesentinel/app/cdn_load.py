@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -171,17 +173,20 @@ def _http_json(
     method: str,
     url: str,
     bearer: str,
-    body: Optional[dict] = None,
+    body: Optional[dict | bytes] = None,
     timeout: float = 10.0,
+    extra_headers: Optional[dict] = None,
 ) -> tuple[int, Any]:
+    """body: a dict to send as JSON, or JSON already encoded (when its exact bytes are signed)."""
     data = None
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {bearer}",
         "User-Agent": "VoiceSentinel-Processor",
+        **(extra_headers or {}),
     }
     if body is not None:
-        data = json.dumps(body).encode("utf-8")
+        data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
@@ -208,6 +213,7 @@ async def post_load_report(ws_manager: Any, config: dict) -> Optional[dict]:
         return None
 
     metrics = compute_load_metrics(ws_manager, config)
+    ticket_key = pool_v2_settings(config)["ticket_key"]
     payload = {
         "serverId": settings["server_id"],
         "serverIp": settings["server_ip"],
@@ -223,14 +229,21 @@ async def post_load_report(ws_manager: Any, config: dict) -> Optional[dict]:
         "stages": ws_manager.stage_metrics.snapshot(),
         "clientE2e": ws_manager.client_e2e.snapshot(),
         # The Worker only assigns v2 plugins to processors that can check their tickets.
-        "ticketAuth": pool_v2_settings(config)["ticket_key"] is not None,
+        "ticketAuth": ticket_key is not None,
+        "timestamp": int(time.time()),
     }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    # The report key is shared by every processor; the Worker needs this signature to accept a
+    # report for a standard or dedicated processor (and ignores it for legacy pools).
+    headers = {"X-VS-Signature": hmac.new(ticket_key, raw, hashlib.sha256).hexdigest()} if ticket_key else {}
     status, body = await asyncio.to_thread(
         _http_json,
         "POST",
         settings["directory_load_url"],
         settings["report_key"],
-        payload,
+        raw,
+        10.0,
+        headers,
     )
     if status and 200 <= status < 300:
         logger.debug(

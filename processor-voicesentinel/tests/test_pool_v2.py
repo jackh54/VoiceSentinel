@@ -541,7 +541,7 @@ class CommandTests(unittest.TestCase):
         import app.cdn_load as cdn_load
         calls = []
 
-        def fake_http(method, url, bearer, body=None, timeout=10.0):
+        def fake_http(method, url, bearer, body=None, timeout=10.0, extra_headers=None):
             calls.append(method)
             if method == "POST":
                 return 200, {"ok": True, "state": "active", "commands": [], "pool": self.pool}
@@ -569,8 +569,10 @@ class CommandTests(unittest.TestCase):
     def test_report_carries_v2_fields(self):
         sent = {}
 
-        def fake_http(method, url, bearer, body=None, timeout=10.0):
-            sent.update(body)
+        def fake_http(method, url, bearer, body=None, timeout=10.0, extra_headers=None):
+            sent.clear()
+            sent.update(json.loads(body))
+            sent["_raw"], sent["_headers"] = body, extra_headers
             return 200, {"ok": True, "state": "active", "commands": []}
 
         import app.cdn_load as cdn_load
@@ -590,6 +592,10 @@ class CommandTests(unittest.TestCase):
         self.assertIn("queueMsP95", sent["stages"])
         self.assertEqual(sent["clientE2e"]["samples"], 0)
         self.assertIs(sent["ticketAuth"], True)
+        self.assertLess(abs(sent["timestamp"] - pool_v2.time.time()), 5)
+        # X-VS-Signature: hex HMAC-SHA256(this processor's ticket key, the exact bytes sent).
+        expected = hmac.new(bytes.fromhex(KEY_HEX), sent["_raw"], hashlib.sha256).hexdigest()
+        self.assertEqual(sent["_headers"], {"X-VS-Signature": expected})
 
         cdn_load._http_json = fake_http
         try:
@@ -597,6 +603,41 @@ class CommandTests(unittest.TestCase):
         finally:
             cdn_load._http_json = real
         self.assertIs(sent["ticketAuth"], False)
+        self.assertEqual(sent["_headers"], {})
+
+
+class HttpJsonTests(unittest.TestCase):
+    def test_sends_pre_encoded_bytes_unchanged_with_extra_headers(self):
+        import app.cdn_load as cdn_load
+        captured = {}
+
+        class Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b'{"ok":true}'
+
+        def fake_urlopen(req, timeout):
+            captured["data"], captured["headers"] = req.data, dict(req.header_items())
+            return Resp()
+
+        real = cdn_load.urllib.request.urlopen
+        cdn_load.urllib.request.urlopen = fake_urlopen
+        try:
+            raw = b'{"a":1,"b":"x"}'
+            status, body = cdn_load._http_json("POST", "https://example.invalid/load", "k", raw, 10.0, {"X-VS-Signature": "ab"})
+        finally:
+            cdn_load.urllib.request.urlopen = real
+        self.assertEqual((status, body), (200, {"ok": True}))
+        self.assertEqual(captured["data"], raw)
+        self.assertEqual(captured["headers"]["X-vs-signature"], "ab")
+        self.assertEqual(captured["headers"]["Content-type"], "application/json")
 
 
 class ConfigTests(unittest.TestCase):
