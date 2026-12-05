@@ -405,6 +405,57 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.sockets["t1"].sent, [{"type": "reassign", "reason": "rebalance", "delay_ms": 5000}])
         self.assertEqual(self.sockets["old"].sent, [{"type": "rebalance", **payload}])
 
+    def test_own_balancing_only_in_legacy_default(self):
+        cases = [
+            ({"state": "active", "pool": "legacy-default"}, True),
+            ({"state": "active", "pool": "standard"}, False),
+            ({"state": "active", "pool": "dedicated"}, False),
+            ({"state": "active", "pool": "legacy-hv"}, False),
+        ]
+        for response, expected in cases:
+            monitor = CdnLoadMonitor(self.manager, main.config)
+            self.run_async(monitor.apply_directory_response(response))
+            self.assertEqual(monitor.runs_own_balancing(), expected, response["pool"])
+
+    def test_old_worker_without_pool_falls_back_to_config_pool(self):
+        for config_pool, expected in [("default", True), ("high_volume", False)]:
+            cfg = {**main.config, "pool_server": True, "pool_server_load": {
+                "directory_load_url": "https://example.invalid/load", "report_key": "k",
+                "server_id": PID, "server_ip": "ws://x:1", "pool": config_pool}}
+            monitor = CdnLoadMonitor(self.manager, cfg)
+            self.run_async(monitor.apply_directory_response({"ok": True}))
+            self.assertEqual(monitor.runs_own_balancing(), expected, config_pool)
+
+    def test_tick_skips_rebalance_outside_legacy_default(self):
+        """A busy processor in the standard pool must not fetch peers or signal clients."""
+        import app.cdn_load as cdn_load
+        calls = []
+
+        def fake_http(method, url, bearer, body=None, timeout=10.0):
+            calls.append(method)
+            if method == "POST":
+                return 200, {"ok": True, "state": "active", "commands": [], "pool": self.pool}
+            return 200, {"servers": [{"serverId": 9, "serverIp": "ws://peer:1", "serverLoad": 1}],
+                         "highVolumeServers": []}
+
+        cfg = {**main.config, "pool_server": True, "pool_server_load": {
+            "directory_load_url": "https://example.invalid/load", "report_key": "k",
+            "server_id": PID, "server_ip": "ws://x:1", "pool": "default"}}
+        self.manager._processing_queue = asyncio.Queue()
+        for _ in range(500):
+            self.manager._processing_queue.put_nowait(object())
+        real = cdn_load._http_json
+        cdn_load._http_json = fake_http
+        try:
+            for pool, expect_fetch in [("standard", False), ("legacy-default", True)]:
+                self.pool = pool
+                calls.clear()
+                monitor = CdnLoadMonitor(self.manager, cfg)
+                self.run_async(monitor._tick())
+                self.assertEqual("GET" in calls, expect_fetch, pool)
+        finally:
+            cdn_load._http_json = real
+
     def test_report_carries_v2_fields(self):
         sent = {}
 

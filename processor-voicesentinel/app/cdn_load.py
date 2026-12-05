@@ -327,6 +327,8 @@ class CdnLoadMonitor:
         self._last_rebalance_at = 0.0
         self._last_heavy_move_at: dict[str, float] = {}
         self._drain_told_at: dict[str, float] = {}
+        # Pool the Worker last said this processor is in; None until a pool v2 Worker answers.
+        self._directory_pool: Optional[str] = None
         self._task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -369,11 +371,25 @@ class CdnLoadMonitor:
             await self.apply_directory_response(response)
             if response.get("state") in ("draining", "disabled"):
                 return
+        if not self.runs_own_balancing():
+            return
         await self._maybe_move_heavy_clients()
         await self._maybe_rebalance()
 
+    def runs_own_balancing(self) -> bool:
+        """Processor-side rebalance and heavy-client moves are only for the legacy default pool.
+        Pool v2 pools are balanced by the Worker's assignment; old Workers send no pool, so the
+        config pool decides."""
+        if self._directory_pool is not None:
+            return self._directory_pool == "legacy-default"
+        settings = cdn_load_settings(self.config)
+        return bool(settings) and settings["pool"] == "default"
+
     async def apply_directory_response(self, response: dict) -> None:
         """Run the Worker's commands and drain state. Old Workers send neither."""
+        pool = response.get("pool")
+        if isinstance(pool, str) and pool:
+            self._directory_pool = pool
         commands = response.get("commands")
         for command in commands if isinstance(commands, list) else []:
             await self._run_command(command)
