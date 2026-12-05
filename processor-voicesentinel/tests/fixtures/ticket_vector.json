@@ -2,7 +2,10 @@
   "masterSecret": "test-master-secret",
   "licenseKey": "TEST-LICENSE-KEY",
   "pid": 4,
-  "keyHex": "abc0751db08a96456f14ef98d6fc235928c1542b50df96833a214764c051fa45",
+  "keyVersion": 1,
+  "derivation": "HMAC-SHA256(masterSecret, \"vs-ticket:\" + pid + \":\" + keyVersion)",
+  "keyHex": "a9f382882c65e830263d061592dd9f2d79399eedcd689a74b3586426aa8df264",
+  "keyHexVersion2": "ac1ecedd2ac802655c6249e127c711c6de330dba08fb868859301ae9ee7a787f",
   "payloadJson": "{\"v\":1,\"fp\":\"8d3e78791c4b1734e1c510a56f559f3dc6da8e310f88ab3c288ad41da6b964ce\",\"pid\":4,\"pool\":\"dedicated\",\"iat\":1765000000,\"exp\":1765000600}",
-  "ticket": "v1.eyJ2IjoxLCJmcCI6IjhkM2U3ODc5MWM0YjE3MzRlMWM1MTBhNTZmNTU5ZjNkYzZkYThlMzEwZjg4YWIzYzI4OGFkNDFkYTZiOTY0Y2UiLCJwaWQiOjQsInBvb2wiOiJkZWRpY2F0ZWQiLCJpYXQiOjE3NjUwMDAwMDAsImV4cCI6MTc2NTAwMDYwMH0.QPYY4ydRaWX_Q1wIklX3Yh1LABb1bDYvxdMfBAJtENk"
+  "ticket": "v1.eyJ2IjoxLCJmcCI6IjhkM2U3ODc5MWM0YjE3MzRlMWM1MTBhNTZmNTU5ZjNkYzZkYThlMzEwZjg4YWIzYzI4OGFkNDFkYTZiOTY0Y2UiLCJwaWQiOjQsInBvb2wiOiJkZWRpY2F0ZWQiLCJpYXQiOjE3NjUwMDAwMDAsImV4cCI6MTc2NTAwMDYwMH0.n4uCNwd31ALmMH2_1NLCAR8t-2Wek-IZITdfAES6n6s"
 }

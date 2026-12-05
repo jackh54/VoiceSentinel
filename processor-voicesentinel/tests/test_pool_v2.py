@@ -64,7 +64,7 @@ def make_ticket(pid=PID, fp=FP, pool="dedicated", iat=None, exp=None, key=None, 
     exp = iat + 600 if exp is None else exp
     payload = b64url(json.dumps(
         {"v": 1, "fp": fp, "pid": pid, "pool": pool, "iat": iat, "exp": exp}, separators=(",", ":")).encode())
-    key = ticket_key_for_processor(MASTER, pid) if key is None else key
+    key = ticket_key_for_processor(MASTER, pid, VECTOR["keyVersion"]) if key is None else key
     return f"v1.{payload}.{b64url(hmac.new(key, payload.encode('ascii'), hashlib.sha256).digest())}"
 
 
@@ -83,13 +83,20 @@ class TicketTests(unittest.TestCase):
         return verify_ticket(ticket, self.key if key is None else key, pid, fp, self.now if now is None else now)
 
     def test_contract_vector(self):
-        self.assertEqual(ticket_key_for_processor(MASTER, PID).hex(), KEY_HEX)
+        self.assertEqual(ticket_key_for_processor(MASTER, PID, 1).hex(), KEY_HEX)
+        self.assertEqual(ticket_key_for_processor(MASTER, PID, 2).hex(), VECTOR["keyHexVersion2"])
         self.assertEqual(hashlib.sha256(LICENSE.encode()).hexdigest(), FP)
         result = self.verify(VECTOR["ticket"])
         self.assertTrue(result.ok, result.reason)
         self.assertEqual((result.pool, result.pid), ("dedicated", PID))
         payload_part = VECTOR["ticket"].split(".")[1]
         self.assertEqual(base64.urlsafe_b64decode(payload_part + "==").decode(), VECTOR["payloadJson"])
+
+    def test_rotated_key_refuses_tickets_signed_with_the_old_one(self):
+        rotated = bytes.fromhex(VECTOR["keyHexVersion2"])
+        self.assertEqual(self.verify(VECTOR["ticket"], key=rotated).reason, "ticket_invalid")
+        new_ticket = make_ticket(key=ticket_key_for_processor(MASTER, PID, 2))
+        self.assertTrue(self.verify(new_ticket, key=rotated).ok)
 
     def test_ticket_for_another_processor(self):
         self.assertEqual(self.verify(make_ticket(pid=PID + 1)).reason, "ticket_wrong_processor")

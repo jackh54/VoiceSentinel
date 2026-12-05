@@ -66,10 +66,10 @@ def pool_v2_settings(config: dict) -> dict[str, Any]:
     return {"ticket_key": ticket_key, "trusted_proxies": proxies}
 
 
-def ticket_key_for_processor(master_secret: bytes, processor_id: int) -> bytes:
-    """key_pid = HMAC-SHA256(master, "vs-ticket:<pid>"). Only the Worker holds the master;
-    tests and the admin dashboard use this to derive a processor's key."""
-    return hmac.new(master_secret, f"vs-ticket:{processor_id}".encode("ascii"), hashlib.sha256).digest()
+def ticket_key_for_processor(master_secret: bytes, processor_id: int, key_version: int) -> bytes:
+    """key_pid = HMAC-SHA256(master, "vs-ticket:<pid>:<version>"). Only the Worker holds the
+    master; the dashboard shows each processor its key, and rotating it bumps the version."""
+    return hmac.new(master_secret, f"vs-ticket:{processor_id}:{key_version}".encode("ascii"), hashlib.sha256).digest()
 
 
 def _b64url_decode(part: str) -> bytes:
