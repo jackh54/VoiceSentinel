@@ -17,6 +17,7 @@ class ConfigValidator:
         self._validate_server(config)
         self._validate_pool_server(config)
         self._validate_pool_v2(config)
+        self._validate_network(config)
         self._validate_transcription(config)
         self._validate_audio(config)
         self._validate_processing(config)
@@ -106,6 +107,21 @@ class ConfigValidator:
                 ipaddress.ip_network(str(proxy).strip(), strict=False)
             except ValueError:
                 self.errors.append(f"pool_v2.trusted_proxies has an invalid IP or CIDR: {proxy}")
+
+    def _validate_network(self, config: Dict[str, Any]):
+        block = config.get("network")
+        if block is None:
+            return
+        if not isinstance(block, dict):
+            self.errors.append(f"network must be an object, got: {type(block).__name__}")
+            return
+        for key in ("secret", "url"):
+            val = block.get(key, "")
+            if not isinstance(val, str):
+                self.errors.append(f"network.{key} must be a string, got: {type(val).__name__}")
+        url = block.get("url", "")
+        if isinstance(url, str) and url and not url.startswith("https://"):
+            self.errors.append("network.url must start with https://")
 
     def _validate_transcription(self, config: Dict[str, Any]):
         transcription = config.get("transcription", {})

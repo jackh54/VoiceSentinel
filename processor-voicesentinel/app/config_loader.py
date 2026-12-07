@@ -18,6 +18,8 @@ _ENV_MAPPINGS: Dict[str, Tuple[str, ...]] = {
     "POOL_SERVER": ("pool_server",),
     "POOL_SERVER_AUDIT_LOG": ("pool_server_audit_log",),
     "POOL_SERVER_TRANSCRIPTS_DIR": ("pool_server_transcripts_dir",),
+    "VS_NETWORK_SECRET": ("network", "secret"),
+    "VS_NETWORK_URL": ("network", "url"),
     "TRANSCRIPTION_MODEL": ("transcription", "model"),
     "TRANSCRIPTION_LANGUAGE": ("transcription", "language"),
     "TRANSCRIPTION_DEVICE": ("transcription", "device"),
@@ -163,6 +165,7 @@ def get_default_config() -> Dict[str, Any]:
             "server_ip": "",
         },
         "pool_v2": {"ticket_key": "", "trusted_proxies": []},
+        "network": {"secret": "", "url": "https://cloud.pandascript.dev"},
         "report_buffer": {
             "enabled": False,
             "path": "report_buffer/",

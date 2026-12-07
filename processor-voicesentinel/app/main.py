@@ -9,6 +9,7 @@ import base64
 import hashlib
 import hmac
 import re
+import uuid
 from functools import lru_cache
 from collections import Counter, deque
 from datetime import datetime, timezone
@@ -38,6 +39,15 @@ from app.report_buffer import (
     sanitize_player_query,
     sanitize_seconds_seconds,
     check_evidence_rate_limits,
+)
+from app.network_report import (
+    MAX_IN_FLIGHT as NETWORK_REPORTS_MAX_IN_FLIGHT,
+    is_uuid,
+    network_report_settings,
+    note_dropped_report,
+    post_network_report,
+    report_tier,
+    shutdown_network_reports,
 )
 from app.cdn_load import CdnLoadMonitor, cdn_load_enabled, cdn_load_settings, requires_ticket
 from app.pool_v2 import (
@@ -193,6 +203,9 @@ class WebSocketManager:
         self._license_fingerprints = {}
         self._license_plain = {}
         self._auth_server_keys = {}
+        # Clients whose license was verified for this connection -> their share_transcripts opt-in.
+        self._network_reporting = {}
+        self._network_tasks = set()
         self.transcriber = None
         self.llm_detector = None
         self.config = {}
@@ -409,6 +422,9 @@ class WebSocketManager:
         self._license_fingerprints[client_id] = fingerprint or ""
         self._license_plain[client_id] = license_plain or ""
 
+    def set_network_reporting(self, client_id: str, share_transcripts: bool) -> None:
+        self._network_reporting[client_id] = share_transcripts
+
     def set_auth_server_key(self, client_id: str, server_key: str) -> None:
         self._auth_server_keys[client_id] = server_key if isinstance(server_key, str) else ""
 
@@ -429,6 +445,7 @@ class WebSocketManager:
         self._license_fingerprints.pop(client_id, None)
         self._license_plain.pop(client_id, None)
         self._auth_server_keys.pop(client_id, None)
+        self._network_reporting.pop(client_id, None)
         self._ticket_clients.pop(client_id, None)
         self._session_settings.pop(client_id, None)
         self._assemblers.pop(client_id, None)
@@ -780,11 +797,35 @@ class WebSocketManager:
                 response_data["llm_confidence"] = llm_confidence
                 response_data["llm_reason"] = llm_reason
 
+            network_settings = network_report_settings(self.config)
+            network_id = None
+            if (is_profane or should_mute) and network_settings and client_id in self._network_reporting \
+                    and is_uuid(actual_session_id):
+                if len(self._network_tasks) >= NETWORK_REPORTS_MAX_IN_FLIGHT:
+                    note_dropped_report()
+                else:
+                    network_id = str(uuid.uuid4())
+                    response_data["network_id"] = network_id
+                    # Read now: the client may disconnect while the reply is being sent.
+                    network_license = self.get_license_plain(client_id)
+                    network_transcript = (transcript or "") if self._network_reporting[client_id] else None
+
             if (is_profane or should_mute) and self.config.get("response", {}).get("include_audio", False):
                 import base64
                 response_data["audio_data"] = base64.b64encode(audio_data).decode("utf-8")
             
             await self.send_message(client_id, response_data)
+            if network_id:
+                task = asyncio.create_task(post_network_report(
+                    network_settings,
+                    network_license,
+                    network_id,
+                    actual_session_id,
+                    report_tier(should_mute, mute_flagged_words),
+                    network_transcript,
+                ))
+                self._network_tasks.add(task)
+                task.add_done_callback(self._network_tasks.discard)
             if received_at is not None and enqueued_at is not None:
                 self.stage_metrics.record(
                     (stt_slot_at - enqueued_at) * 1000,
@@ -946,6 +987,8 @@ async def lifespan(app: FastAPI):
             "Public pool processor: set server.server_key in config.json "
             "(gitignored) to match the plugin pool auth key"
         )
+    if config.get("pool_server") and not network_report_settings(config):
+        logger.warning("network.secret (VS_NETWORK_SECRET) is not set: flagged transcripts will not be reported to the VoiceSentinel Network")
     if license_verifier.enabled:
         logger.info("Server-side license enforcement: %s", license_verifier.describe())
     else:
@@ -986,6 +1029,7 @@ async def lifespan(app: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
+    shutdown_network_reports()
 
 config = load_config()
 license_verifier = LicenseVerifier(config)
@@ -1179,11 +1223,11 @@ async def _reject_auth(websocket: WebSocket, reason: str, code: int = 1000) -> N
     await websocket.close(code=code)
 
 
-AUTH_SUCCESS_MESSAGE = {
-    "type": "auth_success",
-    "protocol": 2,
-    "capabilities": ["binary_audio_v1", "reassign", "client_metrics"],
-}
+def _auth_success_message() -> dict:
+    capabilities = ["binary_audio_v1", "reassign", "client_metrics"]
+    if network_report_settings(config):
+        capabilities.append("network_reports_v1")
+    return {"type": "auth_success", "protocol": 2, "capabilities": capabilities}
 
 
 def _own_processor_id() -> int:
@@ -1272,6 +1316,9 @@ async def _authenticate_ticket(websocket: WebSocket, client_id: str, data: dict,
         return False
     ws_manager.set_client_license(client_id, fingerprint, license_plain)
     ws_manager.set_auth_server_key(client_id, "")
+    # The Worker verified the license when it issued the ticket.
+    if license_plain:
+        ws_manager.set_network_reporting(client_id, data.get("share_transcripts") is True)
     ws_manager.mark_ticket_client(client_id, fingerprint, result.pool)
     pool_audit_emit(
         config,
@@ -1291,7 +1338,7 @@ async def _authenticate_ticket(websocket: WebSocket, client_id: str, data: dict,
             client_integrity, client_state or "?", fingerprint[:12] or "<none>",
             remote_ip or "?", client_version or "?",
         )
-    await ws_manager.send_message(client_id, AUTH_SUCCESS_MESSAGE)
+    await ws_manager.send_message(client_id, _auth_success_message())
     return True
 
 
@@ -1413,6 +1460,8 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                     authenticated = True
                     ws_manager.set_client_license(client_id, fingerprint, license_plain)
                     ws_manager.set_auth_server_key(client_id, server_key)
+                    if decision.status == "valid":
+                        ws_manager.set_network_reporting(client_id, data.get("share_transcripts") is True)
                     pool_audit_emit(
                         config,
                         "auth_success",
@@ -1437,7 +1486,7 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                             client_integrity, client_state or "?", fingerprint[:12] or "<none>",
                             remote_ip or "?", client_version or "?",
                         )
-                    await ws_manager.send_message(client_id, AUTH_SUCCESS_MESSAGE)
+                    await ws_manager.send_message(client_id, _auth_success_message())
                 else:
                     pool_audit_emit(
                         config,
